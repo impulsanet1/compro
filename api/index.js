@@ -680,6 +680,11 @@ function configureCors(req, res) {
   const allowedOrigins = new Set();
   if (configuredAppUrl) {
     allowedOrigins.add(configuredAppUrl);
+    if (configuredAppUrl.includes('ais-dev-')) {
+      allowedOrigins.add(configuredAppUrl.replace('ais-dev-', 'ais-pre-'));
+    } else if (configuredAppUrl.includes('ais-pre-')) {
+      allowedOrigins.add(configuredAppUrl.replace('ais-pre-', 'ais-dev-'));
+    }
   }
 
   const isLocalhostOrigin = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(requestOrigin);
@@ -765,10 +770,12 @@ export default async function handler(req, res) {
       };
 
       const { apiUrl, apiKey } = resolvePublicTrackingCredentials();
+      const liveConfigured = Boolean(apiUrl && apiKey);
 
-      if (!apiUrl || !apiKey) {
+      if (!liveConfigured) {
         return sendJson(res, 200, {
           success: true,
+          liveConfigured: false,
           tracking: uniqueIds.map((id) => buildUnknownOrderTracking(id)),
         });
       }
@@ -783,6 +790,7 @@ export default async function handler(req, res) {
       if (!providerRes || !providerRes.success || !Array.isArray(providerRes.results)) {
         return sendJson(res, 200, {
           success: true,
+          liveConfigured: true,
           tracking: uniqueIds.map((id) => buildUnknownOrderTracking(id)),
         });
       }
@@ -855,6 +863,7 @@ export default async function handler(req, res) {
 
       return sendJson(res, 200, {
         success: true,
+        liveConfigured: true,
         tracking: trackingList,
       });
     }
@@ -1167,6 +1176,192 @@ export default async function handler(req, res) {
         success: profile.followersCount !== null,
         profile,
       });
+    }
+
+    // 7. Provider Services Catalog (Admin only - action=services)
+    if (route === '/provider/services') {
+      const { apiUrl, apiKey } = await resolveProviderCredentials(adminIdToken);
+      if (!apiUrl || !apiKey) {
+        return sendJson(res, 200, {
+          success: false,
+          configured: false,
+          error: 'La clave API del proveedor (MazSocialMarket) no está configurada en config/provider.',
+        });
+      }
+
+      try {
+        const params = new URLSearchParams();
+        params.append('key', apiKey);
+        params.append('action', 'services');
+
+        const response = await fetch(apiUrl, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded',
+            'User-Agent': 'ImpulsaNet-OrderSync/1.0',
+          },
+          body: params.toString(),
+          signal: AbortSignal.timeout(15000),
+        });
+
+        const text = await response.text();
+        let data = null;
+        try {
+          data = JSON.parse(text);
+        } catch {
+          return sendJson(res, 200, {
+            success: false,
+            error: `El proveedor devolvió una respuesta no válida (${response.status}).`,
+          });
+        }
+
+        if (data && typeof data === 'object' && !Array.isArray(data) && data.error) {
+          return sendJson(res, 200, {
+            success: false,
+            error: String(data.error),
+          });
+        }
+
+        if (!Array.isArray(data)) {
+          return sendJson(res, 200, {
+            success: false,
+            error: 'El proveedor no devolvió una lista de servicios válida.',
+          });
+        }
+
+        const normalizedServices = data.map((s) => ({
+          service: String(s.service ?? ''),
+          name: String(s.name ?? ''),
+          type: String(s.type ?? 'Default'),
+          category: String(s.category ?? ''),
+          rate: Number(s.rate ?? 0),
+          min: Number(s.min ?? 0),
+          max: Number(s.max ?? 0),
+          refill: Boolean(s.refill),
+          cancel: Boolean(s.cancel),
+        }));
+
+        return sendJson(res, 200, {
+          success: true,
+          services: normalizedServices,
+        });
+      } catch (err) {
+        return sendJson(res, 200, {
+          success: false,
+          error: err?.message || 'Error al consultar el catálogo de servicios del proveedor.',
+        });
+      }
+    }
+
+    // 8. Create Order in Provider (Admin only - action=add)
+    if (route === '/provider/create-order') {
+      const { service, providerServiceId, link, quantity } = body || {};
+      const resolvedServiceId = String(providerServiceId ?? service ?? '').trim();
+      const resolvedLink = String(link ?? '').trim();
+      const resolvedQty = Number(quantity);
+
+      if (!resolvedServiceId || !/^\d+$/.test(resolvedServiceId)) {
+        return sendJson(res, 200, {
+          success: false,
+          error: 'Debes indicar un ID numérico de servicio de MazSocialMarket válido (ej. 1234).',
+        });
+      }
+
+      if (!resolvedLink) {
+        return sendJson(res, 200, {
+          success: false,
+          error: 'Debes ingresar el enlace o cuenta (@usuario) del cliente para enviar el pedido al proveedor.',
+        });
+      }
+
+      if (!resolvedQty || isNaN(resolvedQty) || resolvedQty <= 0) {
+        return sendJson(res, 200, {
+          success: false,
+          error: 'La cantidad del pedido debe ser un número mayor a 0.',
+        });
+      }
+
+      const { apiUrl, apiKey } = await resolveProviderCredentials(adminIdToken);
+      if (!apiUrl || !apiKey) {
+        return sendJson(res, 200, {
+          success: false,
+          configured: false,
+          error: 'La clave API del proveedor (MazSocialMarket) no está configurada en config/provider.',
+        });
+      }
+
+      try {
+        const params = new URLSearchParams();
+        params.append('key', apiKey);
+        params.append('action', 'add');
+        params.append('service', resolvedServiceId);
+        params.append('link', resolvedLink);
+        params.append('quantity', String(Math.round(resolvedQty)));
+
+        const response = await fetch(apiUrl, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded',
+            'User-Agent': 'ImpulsaNet-OrderSync/1.0',
+          },
+          body: params.toString(),
+          signal: AbortSignal.timeout(15000),
+        });
+
+        const text = await response.text();
+        let data = null;
+        try {
+          data = JSON.parse(text);
+        } catch {
+          return sendJson(res, 200, {
+            success: false,
+            error: `El proveedor devolvió una respuesta no válida al crear la orden (${response.status}).`,
+          });
+        }
+
+        if (data?.error) {
+          return sendJson(res, 200, {
+            success: false,
+            error: `MazSocialMarket rechazó la orden: ${data.error}`,
+          });
+        }
+
+        const createdOrderId = data?.order !== undefined && data?.order !== null ? String(data.order).trim() : '';
+        if (!createdOrderId) {
+          return sendJson(res, 200, {
+            success: false,
+            error: 'El proveedor no devolvió un ID de orden al procesar la solicitud.',
+          });
+        }
+
+        // Immediately query status of the newly created order to get charge / startCount if available
+        let orderDetails = null;
+        try {
+          const statusRes = await fetchOrdersFromProvider(apiUrl, apiKey, [createdOrderId]);
+          if (statusRes.success && Array.isArray(statusRes.results) && statusRes.results.length > 0) {
+            orderDetails = statusRes.results[0];
+          }
+        } catch {
+          // Optional status check; ignore if it fails immediately after creation
+        }
+
+        return sendJson(res, 200, {
+          success: true,
+          orderId: createdOrderId,
+          rawStatus: orderDetails?.rawStatus || 'Pending',
+          mappedStatus: orderDetails?.mappedStatus || 'procesando',
+          charge: orderDetails?.charge ?? null,
+          currency: orderDetails?.currency || 'USD',
+          startCount: orderDetails?.startCount ?? null,
+          remains: orderDetails?.remains ?? Math.round(resolvedQty),
+          quantity: orderDetails?.quantity ?? Math.round(resolvedQty),
+        });
+      } catch (err) {
+        return sendJson(res, 200, {
+          success: false,
+          error: err?.message || 'Error de red al crear la orden en el proveedor.',
+        });
+      }
     }
 
     return sendJson(res, 404, {

@@ -46,7 +46,8 @@ import {
   getClientCode,
   getClientTagForSpending,
   ReopenWarrantyParams,
-  ProviderOrderSyncResult
+  ProviderOrderSyncResult,
+  mergeProviderResultsIntoServices
 } from "../types";
 import {
   DEFAULT_BUSINESS_CONFIG,
@@ -1817,6 +1818,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const sDoc: Record<string, any> = {
       socialNetworkId: service.socialNetworkId,
       name: service.name,
+      providerServiceId: service.providerServiceId ? String(service.providerServiceId).trim() : null,
       providerCostPer1000: service.providerCostPer1000 ?? 1810,
       suggestedPricePer1000: service.suggestedPricePer1000 ?? 15000,
       customPresets: service.customPresets || [1000, 2000, 5000, 10000],
@@ -1832,6 +1834,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const sDoc: Record<string, any> = {
       socialNetworkId: service.socialNetworkId,
       name: service.name,
+      providerServiceId: service.providerServiceId ? String(service.providerServiceId).trim() : null,
       providerCostPer1000: service.providerCostPer1000 ?? 1810,
       suggestedPricePer1000: service.suggestedPricePer1000 ?? 15000,
       customPresets: service.customPresets || [1000, 2000, 5000, 10000],
@@ -2554,12 +2557,23 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     try {
       const snap = await getDocs(collection(db, "receipts"));
       const batch = writeBatch(db);
+      const nowIso = new Date().toISOString();
       snap.forEach((docSnap) => {
         const data = docSnap.data() as Receipt;
         const norm = getNormalizedStatus(data.status);
         if (norm === "en_proceso" || norm === "procesando" || norm === "parcial") {
           count++;
-          applyReceiptPatchToBatch(batch, docSnap.id, { status: "completado" });
+          const completedServices = (data.services || []).map((srv) => ({
+            ...srv,
+            mappedStatus: "completado" as const,
+            remains: 0,
+            delivered: Number(srv.quantity) > 0 ? Number(srv.quantity) : (srv.delivered ?? null),
+            lastSyncedAt: nowIso,
+          }));
+          applyReceiptPatchToBatch(batch, docSnap.id, {
+            status: "completado",
+            services: completedServices,
+          });
         }
       });
       if (count > 0) {
@@ -2573,7 +2587,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   /**
    * Syncs a single receipt with MazSocialMarket API by querying its order IDs.
-   * If provider status differs from current status, automatically updates receipt in Firestore.
+   * Persists both status changes and item-level tracking snapshots to Firestore.
    */
   const syncReceiptWithProvider = async (
     receiptId: string
@@ -2598,27 +2612,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return { updated: false, message: res.error || "No se pudo consultar el proveedor." };
       }
 
-      const foundItems = res.results.filter((r) => r.found);
-      if (foundItems.length === 0) {
+      const {
+        services: mergedServices,
+        metricsChanged,
+        determinedStatus,
+        rawStatusSummary,
+      } = mergeProviderResultsIntoServices(targetReceipt.services || [], res.results);
+
+      if (!determinedStatus) {
         return { updated: false, message: "Ningún ID coincide aún con el proveedor." };
       }
 
-      const allCompleted = foundItems.every((r) => r.mappedStatus === "completado");
-      const anyPartial = foundItems.some((r) => r.mappedStatus === "parcial");
-      const anyProcessing = foundItems.some((r) => r.mappedStatus === "procesando");
-      const anyInProcess = foundItems.some((r) => r.mappedStatus === "en_proceso");
-      const anyCanceled = foundItems.some((r) => r.mappedStatus === "cancelado");
-
-      let determinedStatus: "completado" | "en_proceso" | "parcial" | "procesando" | "cancelado" = "en_proceso";
-      if (allCompleted) determinedStatus = "completado";
-      else if (anyPartial) determinedStatus = "parcial";
-      else if (anyProcessing) determinedStatus = "procesando";
-      else if (anyInProcess) determinedStatus = "en_proceso";
-      else if (anyCanceled) determinedStatus = "cancelado";
-      else determinedStatus = "en_proceso";
-
       const oldStatus = getNormalizedStatus(targetReceipt.status);
-      const rawStatusSummary = foundItems.map((f) => `#${f.orderId}: ${f.rawStatus}`).join(", ");
 
       if (determinedStatus !== oldStatus) {
         const nowFormatted = new Date().toLocaleString("es-CO", { dateStyle: "short", timeStyle: "short" });
@@ -2627,6 +2632,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
         await updateReceipt(targetReceipt.id, {
           status: determinedStatus,
+          services: mergedServices,
           internalNotes: updatedNotes,
         });
 
@@ -2637,6 +2643,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           rawStatus: rawStatusSummary,
           message: `Estado actualizado a "${determinedStatus}" (${rawStatusSummary}).`
         };
+      }
+
+      if (metricsChanged) {
+        await commitReceiptPatchAtomically(targetReceipt.id, {
+          services: mergedServices,
+        });
       }
 
       return {
@@ -2723,34 +2735,33 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const foundResults = orderResults.filter((item) => item.found);
 
         if (foundResults.length > 0) {
-          const allCompleted = foundResults.every((item) => item.mappedStatus === "completado");
-          const anyPartial = foundResults.some((item) => item.mappedStatus === "parcial");
-          const anyProcessing = foundResults.some((item) => item.mappedStatus === "procesando");
-          const anyInProcess = foundResults.some((item) => item.mappedStatus === "en_proceso");
-          const anyCanceled = foundResults.some((item) => item.mappedStatus === "cancelado");
+          const {
+            services: mergedServices,
+            metricsChanged,
+            determinedStatus,
+          } = mergeProviderResultsIntoServices(r.services || [], orderResults);
 
-          let finalStatus: "completado" | "en_proceso" | "parcial" | "procesando" | "cancelado" = "en_proceso";
-          if (allCompleted) finalStatus = "completado";
-          else if (anyPartial) finalStatus = "parcial";
-          else if (anyProcessing) finalStatus = "procesando";
-          else if (anyInProcess) finalStatus = "en_proceso";
-          else if (anyCanceled) finalStatus = "cancelado";
-          else finalStatus = "en_proceso";
+          if (!determinedStatus) continue;
 
           const currentNormalized = getNormalizedStatus(r.status);
-          if (finalStatus !== currentNormalized) {
+          if (determinedStatus !== currentNormalized) {
             const nowFormatted = new Date().toLocaleString("es-CO", { dateStyle: "short", timeStyle: "short" });
             const summary = foundResults.map((f) => `#${f.orderId} (${f.rawStatus})`).join(", ");
-            const noteEntry = `[${nowFormatted}] 🔄 Sincronizado automáticamente con MazSocialMarket: ${summary}. Estado actualizado de "${currentNormalized}" a "${finalStatus}".`;
+            const noteEntry = `[${nowFormatted}] 🔄 Sincronizado automáticamente con MazSocialMarket: ${summary}. Estado actualizado de "${currentNormalized}" a "${determinedStatus}".`;
             const updatedNotes = r.internalNotes ? `${r.internalNotes}\n${noteEntry}` : noteEntry;
 
             await updateReceipt(r.id, {
-              status: finalStatus,
+              status: determinedStatus,
+              services: mergedServices,
               internalNotes: updatedNotes,
             });
 
             updatedCount++;
-            details.push(`Comprobante #${r.consecutive || r.id} (${r.clientName}): ${summary} -> Cambiado de "${currentNormalized}" a "${finalStatus}"`);
+            details.push(`Comprobante #${r.consecutive || r.id} (${r.clientName}): ${summary} -> Cambiado de "${currentNormalized}" a "${determinedStatus}"`);
+          } else if (metricsChanged) {
+            await commitReceiptPatchAtomically(r.id, {
+              services: mergedServices,
+            });
           }
         }
       }

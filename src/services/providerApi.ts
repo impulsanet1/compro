@@ -1,6 +1,6 @@
 import { doc, getDoc } from "firebase/firestore";
 import { auth, db } from "../firebase";
-import { ProviderApiConfig, ProviderOrderSyncResult } from "../types";
+import { ProviderApiConfig, ProviderCatalogServiceItem, ProviderOrderSyncResult } from "../types";
 
 const DEFAULT_PROVIDER_URL = "https://mazsocialmarket.com/api/v2";
 
@@ -92,6 +92,39 @@ async function getAuthHeadersAsync(): Promise<Record<string, string>> {
 }
 
 /**
+ * Creates a cross-browser timeout AbortSignal compatible with older mobile WebViews
+ * where AbortSignal.timeout() is not supported.
+ */
+export function createTimeoutSignal(ms: number): { signal?: AbortSignal; cleanup: () => void } {
+  if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
+    try {
+      return {
+        signal: AbortSignal.timeout(ms),
+        cleanup: () => {},
+      };
+    } catch {
+      // Fallback below
+    }
+  }
+
+  if (typeof AbortController !== "undefined") {
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      controller.abort();
+    }, ms);
+    return {
+      signal: controller.signal,
+      cleanup: () => clearTimeout(timer),
+    };
+  }
+
+  return {
+    signal: undefined,
+    cleanup: () => {},
+  };
+}
+
+/**
  * Universal backend caller for `/api/*` routes that attaches the Firebase ID token.
  * Works on both local Express dev server (`/api/<route>`) and Vercel Serverless (`/api?__path=<route>`).
  */
@@ -120,6 +153,7 @@ export async function callBackendApi<T = any>(
   const authHeaders = await getAuthHeadersAsync();
 
   for (const url of candidateUrls) {
+    const timeout = init?.signal ? null : createTimeoutSignal(12000);
     try {
       const res = await fetch(url, {
         ...init,
@@ -127,7 +161,7 @@ export async function callBackendApi<T = any>(
           ...authHeaders,
           ...(init?.headers || {}),
         },
-        signal: init?.signal || AbortSignal.timeout(12000),
+        signal: init?.signal || timeout?.signal,
       });
 
       const text = await res.text();
@@ -157,6 +191,8 @@ export async function callBackendApi<T = any>(
       }
     } catch {
       // Try next candidate URL
+    } finally {
+      timeout?.cleanup();
     }
   }
 
@@ -305,20 +341,120 @@ export async function syncOrderWithProvider(
         simulateIfUnconfigured,
       };
 
-  const backendData = await callBackendApi<ProviderSyncResponse>("provider/order-status", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-    signal: AbortSignal.timeout(15000),
-  });
+  const timeout = createTimeoutSignal(15000);
+  try {
+    const backendData = await callBackendApi<ProviderSyncResponse>("provider/order-status", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal: timeout.signal,
+    });
 
-  if (backendData && typeof backendData.success === "boolean") {
-    return backendData;
+    if (backendData && typeof backendData.success === "boolean") {
+      return backendData;
+    }
+  } finally {
+    timeout.cleanup();
   }
 
   return {
     success: false,
     error: "No se pudo sincronizar el estado de la orden con el servidor /api.",
+  };
+}
+
+export interface ProviderServicesCatalogResponse {
+  success: boolean;
+  configured?: boolean;
+  services?: ProviderCatalogServiceItem[];
+  error?: string;
+}
+
+let cachedCatalogServices: ProviderCatalogServiceItem[] | null = null;
+let cachedCatalogTimestamp = 0;
+
+export async function fetchProviderServicesCatalog(forceRefresh = false): Promise<ProviderServicesCatalogResponse> {
+  if (!forceRefresh && cachedCatalogServices && Date.now() - cachedCatalogTimestamp < 5 * 60 * 1000) {
+    return {
+      success: true,
+      services: cachedCatalogServices,
+    };
+  }
+
+  await ensureProviderCredentialsLoaded();
+  const timeout = createTimeoutSignal(18000);
+  try {
+    const backendData = await callBackendApi<ProviderServicesCatalogResponse>("provider/services", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+      signal: timeout.signal,
+    });
+
+    if (backendData && typeof backendData.success === "boolean") {
+      if (backendData.success && Array.isArray(backendData.services)) {
+        cachedCatalogServices = backendData.services;
+        cachedCatalogTimestamp = Date.now();
+      }
+      return backendData;
+    }
+  } finally {
+    timeout.cleanup();
+  }
+
+  return {
+    success: false,
+    error: "No se pudo consultar el catálogo de servicios de MazSocialMarket.",
+  };
+}
+
+export interface CreateProviderOrderParams {
+  providerServiceId: string | number;
+  link: string;
+  quantity: number;
+}
+
+export interface CreateProviderOrderResponse {
+  success: boolean;
+  configured?: boolean;
+  orderId?: string;
+  rawStatus?: string;
+  mappedStatus?: "procesando" | "en_proceso" | "completado" | "parcial" | "cancelado";
+  charge?: string | number | null;
+  currency?: string;
+  startCount?: string | number | null;
+  remains?: string | number | null;
+  quantity?: string | number | null;
+  error?: string;
+}
+
+export async function createProviderOrder(
+  params: CreateProviderOrderParams
+): Promise<CreateProviderOrderResponse> {
+  await ensureProviderCredentialsLoaded();
+  const timeout = createTimeoutSignal(18000);
+  try {
+    const backendData = await callBackendApi<CreateProviderOrderResponse>("provider/create-order", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        providerServiceId: String(params.providerServiceId).trim(),
+        link: String(params.link).trim(),
+        quantity: Math.round(Number(params.quantity)),
+      }),
+      signal: timeout.signal,
+    });
+
+    if (backendData && typeof backendData.success === "boolean") {
+      return backendData;
+    }
+  } finally {
+    timeout.cleanup();
+  }
+
+  return {
+    success: false,
+    error: "No se pudo crear la orden en el servidor /api.",
   };
 }
 
@@ -374,9 +510,15 @@ export async function auditProviderApiHealth(): Promise<ApiSystemAuditResult> {
   const startMs = Date.now();
   await ensureProviderCredentialsLoaded();
 
-  const healthJson = await callBackendApi<{ server?: string }>("health", {
-    signal: AbortSignal.timeout(6000),
-  });
+  const healthTimeout = createTimeoutSignal(6000);
+  let healthJson: { server?: string } | null = null;
+  try {
+    healthJson = await callBackendApi<{ server?: string }>("health", {
+      signal: healthTimeout.signal,
+    });
+  } finally {
+    healthTimeout.cleanup();
+  }
   const backendServerOnline = Boolean(healthJson?.server === "online");
 
   const cfg = await fetchProviderConfig();

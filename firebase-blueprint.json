@@ -46,6 +46,7 @@
       "properties": {
         "socialNetworkId": { "type": "string" },
         "name": { "type": "string" },
+        "providerServiceId": { "type": "string" },
         "providerCostPer1000": { "type": "number" },
         "providerCostUSDPer1000": { "type": "number" },
         "suggestedPricePer1000": { "type": "number" }

@@ -55,11 +55,18 @@ import {
   isTarjetaDigitalService,
   extractInstagramUsername,
   InstagramProfileData,
-  formatProviderStatus
+  ProviderCatalogServiceItem,
+  formatProviderStatus,
+  mergeProviderResultsIntoServices
 } from "../types";
 import { motion } from "motion/react";
 import { safeCopyToClipboard } from "../utils";
-import { syncOrderWithProvider, fetchInstagramProfile } from "../services/providerApi";
+import {
+  syncOrderWithProvider,
+  fetchInstagramProfile,
+  createProviderOrder,
+  fetchProviderServicesCatalog
+} from "../services/providerApi";
 import { QuoteCalculatorView } from "./QuoteCalculatorView";
 
 export interface InitialClientDraft {
@@ -77,7 +84,7 @@ interface GeneratorViewProps {
 }
 
 export const GeneratorView: React.FC<GeneratorViewProps> = ({ onReceiptGenerated, initialItems, initialClient }) => {
-  const { socialNetworks, services, combos, createReceipt, businessConfig, clients, trmState, isDarkMode } = useApp();
+  const { socialNetworks, services, combos, createReceipt, updateService, businessConfig, clients, trmState, isDarkMode } = useApp();
   const formatCOP = (val: number) => "$" + Math.round(val).toLocaleString("es-CO");
 
   // Client info state
@@ -272,7 +279,7 @@ export const GeneratorView: React.FC<GeneratorViewProps> = ({ onReceiptGenerated
     }
   };
 
-  // Live Provider Sync Feedback State (MazSocialMarket)
+  // Live Provider Sync Feedback State (MazSocialMarket - Option 2 Reverse Auto-fill)
   const [providerSyncChecking, setProviderSyncChecking] = useState(false);
   const [providerOrderFeedback, setProviderOrderFeedback] = useState<{
     orderId: string;
@@ -285,94 +292,180 @@ export const GeneratorView: React.FC<GeneratorViewProps> = ({ onReceiptGenerated
     error?: string;
   } | null>(null);
 
-  // Debounced auto-sync as soon as user types or pastes ID in Emitir comprobante
+  // Direct Provider Order Creation State (MazSocialMarket - Option 6)
+  const [inlineProviderServiceId, setInlineProviderServiceId] = useState<string>("");
+  const [isCreatingProviderOrder, setIsCreatingProviderOrder] = useState<boolean>(false);
+  const [providerCreateError, setProviderCreateError] = useState<string | null>(null);
+  const [providerCreateSuccessMsg, setProviderCreateSuccessMsg] = useState<string | null>(null);
+  const [showInlineCatalogModal, setShowInlineCatalogModal] = useState<boolean>(false);
+  const [inlineCatalogServices, setInlineCatalogServices] = useState<ProviderCatalogServiceItem[]>([]);
+  const [isLoadingInlineCatalog, setIsLoadingInlineCatalog] = useState<boolean>(false);
+  const [inlineCatalogSearch, setInlineCatalogSearch] = useState<string>("");
+
+  // Smart Auto-Detect Social Network & Service when pasting a link or @handle in itemTargetAccount
+  const handleTargetAccountChange = (rawVal: string) => {
+    setItemTargetAccount(rawVal);
+    setIgProfileFeedback(null);
+    setProviderCreateError(null);
+
+    const trimmed = rawVal.trim().toLowerCase();
+    if (!trimmed) return;
+
+    let detectedSnId = "";
+    if (trimmed.includes("instagram.com") || trimmed.startsWith("@")) {
+      const igSn = socialNetworks.find((s) => s.id === "instagram" || s.name.toLowerCase().includes("instagram"));
+      if (igSn) detectedSnId = igSn.id;
+    } else if (trimmed.includes("tiktok.com")) {
+      const ttSn = socialNetworks.find((s) => s.id === "tiktok" || s.name.toLowerCase().includes("tiktok"));
+      if (ttSn) detectedSnId = ttSn.id;
+    } else if (trimmed.includes("facebook.com") || trimmed.includes("fb.watch") || trimmed.includes("fb.com")) {
+      const fbSn = socialNetworks.find((s) => s.id === "facebook" || s.name.toLowerCase().includes("facebook"));
+      if (fbSn) detectedSnId = fbSn.id;
+    } else if (trimmed.includes("youtube.com") || trimmed.includes("youtu.be")) {
+      const ytSn = socialNetworks.find((s) => s.id === "youtube" || s.name.toLowerCase().includes("youtube"));
+      if (ytSn) detectedSnId = ytSn.id;
+    }
+
+    if (detectedSnId && !selectedSocialId) {
+      setSelectedSocialId(detectedSnId);
+      const netServices = services.filter((s) => s.socialNetworkId === detectedSnId);
+      const isPostLink =
+        trimmed.includes("/p/") ||
+        trimmed.includes("/reel/") ||
+        trimmed.includes("/video/") ||
+        trimmed.includes("watch?v=") ||
+        trimmed.includes("youtu.be/") ||
+        trimmed.includes("/posts/") ||
+        trimmed.includes("fb.watch");
+
+      const preferredSrv = netServices.find((s) => {
+        const n = s.name.toLowerCase();
+        return isPostLink ? n.includes("like") || n.includes("vista") : n.includes("seguidor") || n.includes("suscriptor");
+      });
+      if (preferredSrv && !selectedServiceId) {
+        setSelectedServiceId(preferredSrv.id);
+      }
+    }
+  };
+
+  // Debounced auto-sync as soon as user types or pastes 1 or 2 IDs in Emitir comprobante (Option 2 Reverse Fill)
   useEffect(() => {
-    const rawId = (customOrderId || customOrderId2 || "").trim();
-    const matches = rawId.match(/\d{3,}/g);
+    const combinedRaw = [customOrderId, idCountType === "dos" ? customOrderId2 : ""]
+      .filter(Boolean)
+      .join(",");
+    const matches = combinedRaw.match(/\d{3,}/g);
     if (!matches || matches.length === 0) {
       setProviderOrderFeedback(null);
       setProviderSyncChecking(false);
       return;
     }
 
-    const targetId = matches[0];
+    const uniqueTargetIds = Array.from(new Set(matches));
     setProviderSyncChecking(true);
 
     const timer = setTimeout(async () => {
       try {
-        const res = await syncOrderWithProvider(targetId);
+        const res = await syncOrderWithProvider(uniqueTargetIds);
         if (res.success && res.results && res.results.length > 0) {
-          const item = res.results[0];
-          if (item.found) {
-            const safeMappedStatus: ReceiptStatus =
-              item.mappedStatus === "desconocido" ? "en_proceso" : item.mappedStatus;
+          const foundOrders = res.results.filter((r) => r.found);
+          if (foundOrders.length > 0) {
+            const firstItem = foundOrders[0];
+            const allCompleted = foundOrders.every((r) => r.mappedStatus === "completado");
+            const anyPartial = foundOrders.some((r) => r.mappedStatus === "parcial");
+            const anyProcessing = foundOrders.some((r) => r.mappedStatus === "procesando");
+            const anyCanceled = foundOrders.some((r) => r.mappedStatus === "cancelado");
 
-            // 1. Auto-fill provider cost if returned by MazSocialMarket
-            let detectedCostCOP: number | null = null;
-            if (item.charge !== null && item.charge !== undefined) {
-              const rawCharge = parseFloat(String(item.charge));
-              if (!isNaN(rawCharge) && rawCharge > 0) {
-                const curr = String(item.currency || "USD").toUpperCase();
-                if (curr === "COP" || rawCharge > 100) {
-                  detectedCostCOP = Math.round(rawCharge);
-                } else {
-                  detectedCostCOP = Math.round(rawCharge * (trmState.valor || 4200));
+            const safeMappedStatus: ReceiptStatus = allCompleted
+              ? "completado"
+              : anyPartial
+              ? "parcial"
+              : anyProcessing
+              ? "procesando"
+              : anyCanceled
+              ? "cancelado"
+              : firstItem.mappedStatus === "desconocido"
+              ? "en_proceso"
+              : firstItem.mappedStatus;
+
+            // 1. Sum provider cost across all pasted IDs if returned by MazSocialMarket
+            let totalDetectedCostCOP = 0;
+            let hasDetectedCost = false;
+            for (const ord of foundOrders) {
+              if (ord.charge !== null && ord.charge !== undefined) {
+                const rawCharge = parseFloat(String(ord.charge));
+                if (!isNaN(rawCharge) && rawCharge > 0) {
+                  hasDetectedCost = true;
+                  const curr = String(ord.currency || "USD").toUpperCase();
+                  if (curr === "COP" || rawCharge > 100) {
+                    totalDetectedCostCOP += Math.round(rawCharge);
+                  } else {
+                    totalDetectedCostCOP += Math.round(rawCharge * (trmState.valor || 4200));
+                  }
                 }
-                setIsOverridingCost(true);
-                setItemProviderCost(String(detectedCostCOP));
               }
             }
 
-            // 2. Auto-fill startCount if returned by MazSocialMarket
+            const detectedCostCOP = hasDetectedCost ? totalDetectedCostCOP : null;
+            if (detectedCostCOP !== null) {
+              setIsOverridingCost(true);
+              setItemProviderCost(String(detectedCostCOP));
+            }
+
+            // 2. Auto-fill startCount from first order if returned by MazSocialMarket
             let detectedStartCount: string | number | null = null;
             if (
-              item.startCount !== null &&
-              item.startCount !== undefined &&
-              String(item.startCount).trim() !== "" &&
-              !isNaN(Number(item.startCount)) &&
-              Number(item.startCount) >= 0
+              firstItem.startCount !== null &&
+              firstItem.startCount !== undefined &&
+              String(firstItem.startCount).trim() !== "" &&
+              !isNaN(Number(firstItem.startCount)) &&
+              Number(firstItem.startCount) >= 0
             ) {
-              detectedStartCount = Number(item.startCount);
+              detectedStartCount = Number(firstItem.startCount);
               setItemStartCount(String(detectedStartCount));
             }
 
-            // 3. Auto-fill quantity if returned by MazSocialMarket and no quantity chosen yet
-            let detectedQty: number | null = null;
-            if (item.quantity !== null && item.quantity !== undefined) {
-              const qNum = parseInt(String(item.quantity), 10);
-              if (!isNaN(qNum) && qNum > 0) {
-                detectedQty = qNum;
-                setSelectedQtyMode((prevMode) => {
-                  if (prevMode) return prevMode;
-                  setCustomQtyValue(String(qNum));
-                  return "custom";
-                });
+            // 3. Auto-fill exact quantity (Option 2: always apply the provider's exact quantity)
+            let totalDetectedQty = 0;
+            let hasDetectedQty = false;
+            for (const ord of foundOrders) {
+              if (ord.quantity !== null && ord.quantity !== undefined) {
+                const qNum = parseInt(String(ord.quantity), 10);
+                if (!isNaN(qNum) && qNum > 0) {
+                  hasDetectedQty = true;
+                  totalDetectedQty += qNum;
+                }
               }
             }
 
+            const detectedQty = hasDetectedQty ? totalDetectedQty : null;
+            if (detectedQty !== null && detectedQty > 0) {
+              setSelectedQtyMode("custom");
+              setCustomQtyValue(String(detectedQty));
+            }
+
             setProviderOrderFeedback({
-              orderId: item.orderId,
+              orderId: foundOrders.map((o) => o.orderId).join(", "),
               found: true,
-              rawStatus: item.rawStatus,
+              rawStatus: firstItem.rawStatus,
               mappedStatus: safeMappedStatus,
               autoCostCOP: detectedCostCOP,
               autoStartCount: detectedStartCount,
               autoQuantity: detectedQty,
             });
-            // Automatically update receipt status to what the provider reports!
             setStatus(safeMappedStatus);
           } else {
+            const firstErr = res.results[0];
             setProviderOrderFeedback({
-              orderId: targetId,
+              orderId: uniqueTargetIds.join(", "),
               found: false,
-              rawStatus: item.rawStatus || "No encontrado",
+              rawStatus: firstErr?.rawStatus || "No encontrado",
               mappedStatus: "en_proceso",
-              error: item.error || "ID aún no registrado en MazSocialMarket"
+              error: firstErr?.error || "ID aún no registrado en MazSocialMarket"
             });
           }
         } else {
           setProviderOrderFeedback({
-            orderId: targetId,
+            orderId: uniqueTargetIds.join(", "),
             found: false,
             rawStatus: "Sin respuesta",
             mappedStatus: "en_proceso",
@@ -381,7 +474,7 @@ export const GeneratorView: React.FC<GeneratorViewProps> = ({ onReceiptGenerated
         }
       } catch (err: any) {
         setProviderOrderFeedback({
-          orderId: targetId,
+          orderId: uniqueTargetIds.join(", "),
           found: false,
           rawStatus: "Error",
           mappedStatus: "en_proceso",
@@ -390,10 +483,10 @@ export const GeneratorView: React.FC<GeneratorViewProps> = ({ onReceiptGenerated
       } finally {
         setProviderSyncChecking(false);
       }
-    }, 550);
+    }, 450);
 
     return () => clearTimeout(timer);
-  }, [customOrderId, customOrderId2, trmState.valor]);
+  }, [customOrderId, customOrderId2, idCountType, trmState.valor]);
 
   // Receipt items array
   const [addedItems, setAddedItems] = useState<ReceiptItem[]>(() => {
@@ -675,19 +768,46 @@ export const GeneratorView: React.FC<GeneratorViewProps> = ({ onReceiptGenerated
     }
   }, [selectedComboObj]);
 
-  // Reset service and quantity fields when social network changes
+  // Sync inlineProviderServiceId when selectedServiceObj changes
+  useEffect(() => {
+    setInlineProviderServiceId(selectedServiceObj?.providerServiceId || "");
+    setProviderCreateError(null);
+    setProviderCreateSuccessMsg(null);
+  }, [selectedServiceObj]);
+
+  // Reset service and quantity fields when social network changes, preserving reverse auto-fill from provider if active
   useEffect(() => {
     setSelectedServiceId("");
-    setSelectedQtyMode("");
-    setCustomQtyValue("");
-    setIsOverridingCost(false);
+    if (providerOrderFeedback?.found && providerOrderFeedback.autoQuantity) {
+      setSelectedQtyMode("custom");
+      setCustomQtyValue(String(providerOrderFeedback.autoQuantity));
+    } else {
+      setSelectedQtyMode("");
+      setCustomQtyValue("");
+    }
+    if (providerOrderFeedback?.found && providerOrderFeedback.autoCostCOP !== null && providerOrderFeedback.autoCostCOP !== undefined) {
+      setIsOverridingCost(true);
+      setItemProviderCost(String(providerOrderFeedback.autoCostCOP));
+    } else {
+      setIsOverridingCost(false);
+    }
   }, [selectedSocialId]);
 
-  // Reset quantity fields when service changes
+  // Reset quantity fields when service changes, preserving reverse auto-fill from provider if active
   useEffect(() => {
-    setSelectedQtyMode("");
-    setCustomQtyValue("");
-    setIsOverridingCost(false);
+    if (providerOrderFeedback?.found && providerOrderFeedback.autoQuantity) {
+      setSelectedQtyMode("custom");
+      setCustomQtyValue(String(providerOrderFeedback.autoQuantity));
+    } else {
+      setSelectedQtyMode("");
+      setCustomQtyValue("");
+    }
+    if (providerOrderFeedback?.found && providerOrderFeedback.autoCostCOP !== null && providerOrderFeedback.autoCostCOP !== undefined) {
+      setIsOverridingCost(true);
+      setItemProviderCost(String(providerOrderFeedback.autoCostCOP));
+    } else {
+      setIsOverridingCost(false);
+    }
   }, [selectedServiceId]);
 
   // Auto-set warranty:
@@ -1147,7 +1267,168 @@ export const GeneratorView: React.FC<GeneratorViewProps> = ({ onReceiptGenerated
     }
   };
 
-  const handleEmitReceipt = async (includePendingForm: boolean = false) => {
+  // Option 6: Open MazSocialMarket catalog modal inline inside GeneratorView
+  const handleOpenInlineCatalog = async (forceRefresh = false) => {
+    setShowInlineCatalogModal(true);
+    if (!forceRefresh && inlineCatalogServices.length > 0) return;
+    setIsLoadingInlineCatalog(true);
+    try {
+      const res = await fetchProviderServicesCatalog(forceRefresh);
+      if (res.success && Array.isArray(res.services)) {
+        setInlineCatalogServices(res.services);
+      }
+    } catch {
+      // ignore
+    } finally {
+      setIsLoadingInlineCatalog(false);
+    }
+  };
+
+  const filteredInlineCatalog = useMemo(() => {
+    const q = inlineCatalogSearch.trim().toLowerCase();
+    if (!q) {
+      const snName = socialNetworks.find((s) => s.id === selectedSocialId)?.name.toLowerCase() || "";
+      if (snName) {
+        const bySn = inlineCatalogServices.filter(
+          (i) => i.category.toLowerCase().includes(snName) || i.name.toLowerCase().includes(snName)
+        );
+        if (bySn.length > 0) return bySn.slice(0, 50);
+      }
+      return inlineCatalogServices.slice(0, 50);
+    }
+    return inlineCatalogServices
+      .filter(
+        (item) =>
+          item.service.toLowerCase().includes(q) ||
+          item.name.toLowerCase().includes(q) ||
+          item.category.toLowerCase().includes(q)
+      )
+      .slice(0, 50);
+  }, [inlineCatalogServices, inlineCatalogSearch, selectedSocialId, socialNetworks]);
+
+  // Option 6: Send order to MazSocialMarket (action=add) and optionally emit receipt in 1 click
+  const handleCreateOrderInProvider = async (emitImmediatelyAfter: boolean) => {
+    setError(null);
+    setProviderCreateError(null);
+    setProviderCreateSuccessMsg(null);
+
+    if (!selectedServiceObj || effectiveQuantity <= 0) {
+      setProviderCreateError("Selecciona el servicio y la cantidad antes de enviar la orden al proveedor.");
+      return;
+    }
+
+    const targetServiceId = (inlineProviderServiceId || selectedServiceObj.providerServiceId || "").trim();
+    if (!targetServiceId || !/^\d+$/.test(targetServiceId)) {
+      setProviderCreateError("Ingresa o selecciona el ID numérico del servicio en MazSocialMarket (ej. 1425).");
+      return;
+    }
+
+    const targetLink = (itemTargetAccount || "").trim();
+    if (!targetLink) {
+      setProviderCreateError("Ingresa el enlace o cuenta (@usuario) del cliente para enviar el pedido a MazSocialMarket.");
+      return;
+    }
+
+    if (emitImmediatelyAfter) {
+      if (!(clientName || "").trim()) {
+        setError("Por favor ingrese el nombre del cliente antes de ordenar y emitir.");
+        return;
+      }
+      if (!(clientPhone || "").trim()) {
+        setError("Por favor ingrese el teléfono de contacto del cliente antes de ordenar y emitir.");
+        return;
+      }
+    }
+
+    setIsCreatingProviderOrder(true);
+    try {
+      // Save providerServiceId on the service if it changed so admin doesn't have to type it again next time
+      if (targetServiceId !== (selectedServiceObj.providerServiceId || "")) {
+        try {
+          await updateService({
+            ...selectedServiceObj,
+            providerServiceId: targetServiceId,
+          });
+        } catch {
+          // non-blocking
+        }
+      }
+
+      const res = await createProviderOrder({
+        providerServiceId: targetServiceId,
+        link: targetLink,
+        quantity: effectiveQuantity,
+      });
+
+      if (!res.success || !res.orderId) {
+        setProviderCreateError(res.error || "MazSocialMarket no devolvió un ID de orden.");
+        return;
+      }
+
+      const createdOrderId = String(res.orderId).trim();
+      setIdCountType("uno");
+      setCustomOrderId(createdOrderId);
+
+      let detectedCostCOP: number | null = null;
+      if (res.charge !== null && res.charge !== undefined) {
+        const rawCharge = parseFloat(String(res.charge));
+        if (!isNaN(rawCharge) && rawCharge > 0) {
+          const curr = String(res.currency || "USD").toUpperCase();
+          detectedCostCOP =
+            curr === "COP" || rawCharge > 100
+              ? Math.round(rawCharge)
+              : Math.round(rawCharge * (trmState.valor || 4200));
+          setIsOverridingCost(true);
+          setItemProviderCost(String(detectedCostCOP));
+        }
+      }
+
+      let detectedStartCount: number | undefined = undefined;
+      if (res.startCount !== null && res.startCount !== undefined && !isNaN(Number(res.startCount))) {
+        detectedStartCount = Number(res.startCount);
+        setItemStartCount(String(detectedStartCount));
+      }
+
+      const safeStatus: ReceiptStatus = res.mappedStatus || "procesando";
+      setStatus(safeStatus);
+
+      setProviderOrderFeedback({
+        orderId: createdOrderId,
+        found: true,
+        rawStatus: res.rawStatus || "Pending",
+        mappedStatus: safeStatus,
+        autoCostCOP: detectedCostCOP,
+        autoStartCount: detectedStartCount ?? null,
+        autoQuantity: effectiveQuantity,
+      });
+
+      setProviderCreateSuccessMsg(`¡Orden #${createdOrderId} creada exitosamente en MazSocialMarket!`);
+
+      if (emitImmediatelyAfter) {
+        // Emit immediately using the newly created orderId and cost
+        await handleEmitReceipt(true, {
+          forcedOrderId: createdOrderId,
+          forcedCostCOP: detectedCostCOP,
+          forcedStartCount: detectedStartCount,
+          forcedStatus: safeStatus,
+        });
+      }
+    } catch (err: any) {
+      setProviderCreateError(err?.message || "Error al crear la orden en MazSocialMarket.");
+    } finally {
+      setIsCreatingProviderOrder(false);
+    }
+  };
+
+  const handleEmitReceipt = async (
+    includePendingForm: boolean = false,
+    overrides?: {
+      forcedOrderId?: string;
+      forcedCostCOP?: number | null;
+      forcedStartCount?: number;
+      forcedStatus?: ReceiptStatus;
+    }
+  ) => {
     setError(null);
 
     if (!(clientName || "").trim()) {
@@ -1179,13 +1460,33 @@ export const GeneratorView: React.FC<GeneratorViewProps> = ({ onReceiptGenerated
     setIsSubmitting(true);
 
     try {
-      const sanitizedServices = itemsToEmit.map((item) => {
-        const ids = getItemOrderIds(item);
-        const finalIds = ids.length > 0 ? ids : [`PED-${Math.floor(100000 + Math.random() * 900000)}`];
+      let sanitizedServices: ReceiptItem[] = itemsToEmit.map((item, idx) => {
+        // Apply overrides from Option 6 direct provider order creation if present on the pending item
+        const isLastPendingItem = includePendingForm && idx === itemsToEmit.length - 1;
+        const effectiveOrderId =
+          isLastPendingItem && overrides?.forcedOrderId ? overrides.forcedOrderId : item.orderId;
+        const effectiveOrderIds =
+          isLastPendingItem && overrides?.forcedOrderId ? [overrides.forcedOrderId] : getItemOrderIds(item);
+        const finalIds =
+          effectiveOrderIds.length > 0 ? effectiveOrderIds : [`PED-${Math.floor(100000 + Math.random() * 900000)}`];
+
+        const updatedCost =
+          isLastPendingItem && overrides?.forcedCostCOP !== undefined && overrides?.forcedCostCOP !== null
+            ? overrides.forcedCostCOP
+            : item.providerCostAtPurchase;
+
+        const updatedStartCount =
+          isLastPendingItem && overrides?.forcedStartCount !== undefined
+            ? overrides.forcedStartCount
+            : item.startCount;
+
         return {
           ...item,
-          orderId: finalIds.join(", "),
-          orderIds: finalIds
+          orderId: effectiveOrderId && isLastPendingItem && overrides?.forcedOrderId ? overrides.forcedOrderId : finalIds.join(", "),
+          orderIds: finalIds,
+          providerCostAtPurchase: updatedCost,
+          providerCostCOP: updatedCost,
+          startCount: updatedStartCount,
         };
       });
 
@@ -1203,8 +1504,8 @@ export const GeneratorView: React.FC<GeneratorViewProps> = ({ onReceiptGenerated
         ? undefined
         : (selectedClientObj?.id || detectedClient?.id);
 
-      // Verify provider status for any numeric order IDs before emitting so status matches provider
-      let finalReceiptStatus: ReceiptStatus = status;
+      // Verify provider status and initial tracking metrics for any numeric order IDs before emitting
+      let finalReceiptStatus: ReceiptStatus = overrides?.forcedStatus || status;
       const numericOrderIds = sanitizedServices
         .flatMap((s) => s.orderIds || [])
         .filter((id) => !/^PED-\d+$/i.test(String(id || "").trim()))
@@ -1214,24 +1515,26 @@ export const GeneratorView: React.FC<GeneratorViewProps> = ({ onReceiptGenerated
         try {
           const syncRes = await syncOrderWithProvider(Array.from(new Set(numericOrderIds)), false);
           if (syncRes.success && syncRes.results) {
-            const foundItems = syncRes.results.filter((r) => r.found);
-            if (foundItems.length > 0) {
-              const allCompleted = foundItems.every((r) => r.mappedStatus === "completado");
-              const anyPartial = foundItems.some((r) => r.mappedStatus === "parcial");
-              const anyProcessing = foundItems.some((r) => r.mappedStatus === "procesando");
-              const anyInProcess = foundItems.some((r) => r.mappedStatus === "en_proceso");
-              const anyCanceled = foundItems.some((r) => r.mappedStatus === "cancelado");
-
-              if (allCompleted) finalReceiptStatus = "completado";
-              else if (anyPartial) finalReceiptStatus = "parcial";
-              else if (anyProcessing) finalReceiptStatus = "procesando";
-              else if (anyInProcess) finalReceiptStatus = "en_proceso";
-              else if (anyCanceled) finalReceiptStatus = "cancelado";
+            const merged = mergeProviderResultsIntoServices(sanitizedServices, syncRes.results);
+            sanitizedServices = merged.services;
+            if (merged.determinedStatus) {
+              finalReceiptStatus = merged.determinedStatus;
             }
           }
         } catch {
           // Keep user-selected status if provider check fails
         }
+      }
+
+      if (finalReceiptStatus === "completado") {
+        const nowIso = new Date().toISOString();
+        sanitizedServices = sanitizedServices.map((srv) => ({
+          ...srv,
+          mappedStatus: "completado" as const,
+          remains: 0,
+          delivered: Number(srv.quantity) > 0 ? Number(srv.quantity) : (srv.delivered ?? null),
+          lastSyncedAt: srv.lastSyncedAt || nowIso,
+        }));
       }
 
       let finalSubtotal = 0;
@@ -2550,6 +2853,56 @@ export const GeneratorView: React.FC<GeneratorViewProps> = ({ onReceiptGenerated
                   )}
                 </div>
               )}
+              {/* Option 2: Quick Reverse Auto-Fill Box (Paste MazSocialMarket Order ID first to fill Quantity, Cost, Start Count & Status) */}
+              <div className={`p-3 rounded-xl border space-y-2 ${
+                isDarkMode
+                  ? "bg-indigo-950/25 border-indigo-800/60"
+                  : "bg-indigo-50/40 border-indigo-200/80"
+              }`}>
+                <div className="flex items-center justify-between gap-2">
+                  <span className={`text-[10px] font-extrabold uppercase tracking-wider flex items-center gap-1.5 ${
+                    isDarkMode ? "text-indigo-300" : "text-indigo-900"
+                  }`}>
+                    <Zap className="w-3.5 h-3.5 text-amber-500" />
+                    <span>⚡ Llenado Rápido por ID de MazSocialMarket</span>
+                  </span>
+                  <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded ${
+                    isDarkMode ? "bg-indigo-900/60 text-indigo-300" : "bg-indigo-100 text-indigo-700"
+                  }`}>
+                    Autocompleta cantidad, costo, inicial y estado
+                  </span>
+                </div>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={customOrderId}
+                    onChange={(e) => setCustomOrderId(e.target.value)}
+                    placeholder="Pega aquí el ID de orden de MazSocialMarket (ej. 4829104)..."
+                    className={`flex-1 px-3 py-1.5 border rounded-lg text-xs font-mono font-bold transition focus:outline-hidden focus:ring-2 focus:ring-indigo-500/20 ${
+                      isDarkMode
+                        ? "bg-slate-900 border-slate-700 text-white placeholder-slate-500 focus:border-indigo-400"
+                        : "bg-white border-indigo-200 text-gray-800 placeholder-gray-400 focus:border-indigo-500"
+                    }`}
+                  />
+                  {customOrderId && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCustomOrderId("");
+                        setCustomOrderId2("");
+                        setProviderOrderFeedback(null);
+                      }}
+                      className={`px-2 py-1 rounded-lg border text-[10px] font-bold cursor-pointer ${
+                        isDarkMode ? "border-slate-700 text-slate-400 hover:bg-slate-800" : "border-gray-200 text-gray-500 hover:bg-gray-100"
+                      }`}
+                      title="Limpiar ID"
+                    >
+                      Limpiar
+                    </button>
+                  )}
+                </div>
+              </div>
+
               {/* Select Social Network */}
               <div>
                 <label className={`block text-[11px] font-semibold uppercase ${
@@ -2562,8 +2915,10 @@ export const GeneratorView: React.FC<GeneratorViewProps> = ({ onReceiptGenerated
                   onChange={(e) => {
                     setSelectedSocialId(e.target.value);
                     setSelectedServiceId("");
-                    setSelectedQtyMode("");
-                    setCustomQtyValue("");
+                    if (!(providerOrderFeedback?.found && providerOrderFeedback.autoQuantity)) {
+                      setSelectedQtyMode("");
+                      setCustomQtyValue("");
+                    }
                   }}
                   className={`mt-1 block w-full px-3.5 py-2 border rounded-lg text-sm transition focus:outline-hidden focus:ring-2 focus:ring-indigo-500/20 ${
                     isDarkMode
@@ -2972,10 +3327,7 @@ export const GeneratorView: React.FC<GeneratorViewProps> = ({ onReceiptGenerated
                         <input
                           type="text"
                           value={itemTargetAccount}
-                          onChange={(e) => {
-                            setItemTargetAccount(e.target.value);
-                            setIgProfileFeedback(null);
-                          }}
+                          onChange={(e) => handleTargetAccountChange(e.target.value)}
                           placeholder={isIg ? "Ej. @juanperez o instagram.com/juanperez" : `Ej. Enlace de la publicación o cuenta de ${netName}`}
                           className={`flex-1 px-3 py-1.5 border rounded-lg text-xs font-medium focus:outline-hidden focus:ring-2 ${
                             isDarkMode
@@ -3039,6 +3391,182 @@ export const GeneratorView: React.FC<GeneratorViewProps> = ({ onReceiptGenerated
                     </div>
                   );
                 })()}
+
+                {/* Option 6: Direct Order Creation in MazSocialMarket via API (action=add) */}
+                {selectedServiceObj && (
+                  <div className={`p-3.5 rounded-xl border space-y-2.5 ${
+                    isDarkMode
+                      ? "bg-indigo-950/30 border-indigo-800/70"
+                      : "bg-gradient-to-r from-indigo-50/70 to-blue-50/50 border-indigo-200"
+                  }`}>
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <span className={`text-[11px] font-extrabold uppercase tracking-wider flex items-center gap-1.5 ${
+                        isDarkMode ? "text-indigo-300" : "text-indigo-900"
+                      }`}>
+                        <Sparkles className="w-3.5 h-3.5 text-indigo-500" />
+                        <span>🚀 Enviar Pedido Directo a MazSocialMarket (1 Clic)</span>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => handleOpenInlineCatalog(false)}
+                        className={`text-[10px] font-bold px-2 py-0.5 rounded border cursor-pointer transition ${
+                          isDarkMode
+                            ? "bg-slate-800 border-slate-700 text-indigo-300 hover:bg-slate-700"
+                            : "bg-white border-indigo-200 text-indigo-700 hover:bg-indigo-50"
+                        }`}
+                      >
+                        🔍 Buscar ID en Catálogo
+                      </button>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <span className={`text-[10px] font-bold uppercase shrink-0 ${
+                        isDarkMode ? "text-slate-400" : "text-gray-600"
+                      }`}>
+                        ID Servicio MazSocial:
+                      </span>
+                      <input
+                        type="text"
+                        value={inlineProviderServiceId}
+                        onChange={(e) => setInlineProviderServiceId(e.target.value)}
+                        placeholder="Ej. 1425"
+                        className={`w-28 px-2.5 py-1 border rounded-lg text-xs font-mono font-bold ${
+                          isDarkMode
+                            ? "bg-slate-900 border-slate-700 text-white placeholder-slate-500"
+                            : "bg-white border-indigo-200 text-gray-900 placeholder-gray-400"
+                        }`}
+                      />
+                      <span className={`text-[10px] truncate ${isDarkMode ? "text-slate-400" : "text-gray-500"}`}>
+                        {selectedServiceObj.providerServiceId
+                          ? "Vinculado automáticamente a este servicio"
+                          : "Se guardará en este servicio al ordenar"}
+                      </span>
+                    </div>
+
+                    {showInlineCatalogModal && (
+                      <div className={`p-2.5 rounded-lg border space-y-2 ${
+                        isDarkMode ? "bg-slate-900 border-slate-700" : "bg-white border-gray-200"
+                      }`}>
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            type="text"
+                            value={inlineCatalogSearch}
+                            onChange={(e) => setInlineCatalogSearch(e.target.value)}
+                            placeholder="Filtrar catálogo de MazSocialMarket (ej. Instagram Seguidores)..."
+                            className={`flex-1 px-2.5 py-1 border rounded text-xs ${
+                              isDarkMode ? "bg-slate-800 border-slate-700 text-white" : "bg-gray-50 border-gray-200 text-gray-800"
+                            }`}
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowInlineCatalogModal(false)}
+                            className="p-1 text-xs text-gray-400 hover:text-gray-600 cursor-pointer"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                        {isLoadingInlineCatalog ? (
+                          <div className="py-3 text-center text-[11px] text-indigo-400">
+                            Cargando servicios de MazSocialMarket...
+                          </div>
+                        ) : (
+                          <div className="max-h-44 overflow-y-auto divide-y divide-slate-800/30 border rounded">
+                            {filteredInlineCatalog.map((itm) => (
+                              <button
+                                key={itm.service}
+                                type="button"
+                                onClick={async () => {
+                                  setInlineProviderServiceId(itm.service);
+                                  setShowInlineCatalogModal(false);
+                                  if (selectedServiceObj) {
+                                    try {
+                                      await updateService({
+                                        ...selectedServiceObj,
+                                        providerServiceId: itm.service,
+                                      });
+                                    } catch {
+                                      // ignore
+                                    }
+                                  }
+                                }}
+                                className={`w-full text-left px-2.5 py-1.5 text-[11px] flex items-center justify-between gap-2 cursor-pointer ${
+                                  isDarkMode ? "hover:bg-slate-800 text-slate-200" : "hover:bg-indigo-50 text-gray-800"
+                                }`}
+                              >
+                                <span className="truncate">
+                                  <strong className="font-mono text-indigo-400 mr-1">#{itm.service}</strong>
+                                  {itm.name}
+                                </span>
+                                <span className="font-mono font-bold text-emerald-500 shrink-0">
+                                  ${itm.rate}/1k
+                                </span>
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {providerCreateError && (
+                      <div className="p-2 rounded-lg bg-rose-500/10 border border-rose-500/30 text-rose-400 text-[11px] font-semibold">
+                        {providerCreateError}
+                      </div>
+                    )}
+
+                    {providerCreateSuccessMsg && (
+                      <div className="p-2 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 text-[11px] font-bold">
+                        {providerCreateSuccessMsg}
+                      </div>
+                    )}
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-0.5">
+                      <button
+                        type="button"
+                        disabled={
+                          isCreatingProviderOrder ||
+                          isSubmitting ||
+                          effectiveQuantity <= 0 ||
+                          !(inlineProviderServiceId || "").trim() ||
+                          !(itemTargetAccount || "").trim() ||
+                          !(clientName || "").trim() ||
+                          !(clientPhone || "").trim()
+                        }
+                        onClick={() => handleCreateOrderInProvider(true)}
+                        className="w-full py-2 px-3 rounded-lg text-xs font-extrabold text-white bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 transition cursor-pointer flex items-center justify-center gap-1.5 shadow-2xs"
+                        title="Crea el pedido en MazSocialMarket, obtiene el ID real y emite el comprobante en 1 solo paso"
+                      >
+                        {isCreatingProviderOrder ? (
+                          <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Zap className="w-3.5 h-3.5 text-amber-300" />
+                        )}
+                        <span>
+                          {isCreatingProviderOrder ? "Ordenando en Proveedor..." : "🚀 Ordenar en Proveedor y Emitir"}
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={
+                          isCreatingProviderOrder ||
+                          effectiveQuantity <= 0 ||
+                          !(inlineProviderServiceId || "").trim() ||
+                          !(itemTargetAccount || "").trim()
+                        }
+                        onClick={() => handleCreateOrderInProvider(false)}
+                        className={`w-full py-2 px-3 rounded-lg text-xs font-bold border disabled:opacity-40 transition cursor-pointer flex items-center justify-center gap-1.5 ${
+                          isDarkMode
+                            ? "bg-slate-800 hover:bg-slate-700 border-slate-700 text-indigo-300"
+                            : "bg-white hover:bg-indigo-50 border-indigo-200 text-indigo-700"
+                        }`}
+                        title="Envía el pedido a MazSocialMarket y rellena automáticamente el ID de orden y costo en este formulario"
+                      >
+                        <PlusCircle className="w-3.5 h-3.5" />
+                        <span>Solo Crear Orden y Llenar ID</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
             </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 mt-2">

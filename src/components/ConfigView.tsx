@@ -49,11 +49,13 @@ import {
   getServiceBaseCosts,
   calculateServicePrices,
   ProviderApiConfig,
+  ProviderCatalogServiceItem,
   ProviderOrderSyncResult
 } from "../types";
 import {
   fetchProviderConfig,
   fetchProviderBalance,
+  fetchProviderServicesCatalog,
   syncOrderWithProvider,
   fetchInstagramProfile,
   testProviderConnection,
@@ -192,6 +194,7 @@ export const ConfigView: React.FC = () => {
   const [selectedSocialId, setSelectedSocialId] = useState(socialNetworks[0]?.id || "");
   const [showAddServiceForm, setShowAddServiceForm] = useState(false);
   const [newServiceName, setNewServiceName] = useState("");
+  const [newServiceProviderId, setNewServiceProviderId] = useState("");
   const [newServiceCostPer1000, setNewServiceCostPer1000] = useState("1810");
   const [newServiceCostUSDPer1000, setNewServiceCostUSDPer1000] = useState("");
   const [newServicePricePer1000, setNewServicePricePer1000] = useState("15000");
@@ -200,12 +203,20 @@ export const ConfigView: React.FC = () => {
   const [selectedServiceId, setSelectedServiceId] = useState<string | null>(null);
 
   // Form states for selected service base costs
+  const [editProviderServiceId, setEditProviderServiceId] = useState<string>("");
   const [editProviderCost, setEditProviderCost] = useState<string>("");
   const [editProviderCostUSD, setEditProviderCostUSD] = useState<string>("");
   const [editSuggestedPrice, setEditSuggestedPrice] = useState<string>("");
   const [editPresetsStr, setEditPresetsStr] = useState<string>("");
   const [serviceSavedSuccess, setServiceSavedSuccess] = useState<boolean>(false);
   const [serviceErrorMessage, setServiceErrorMessage] = useState<string | null>(null);
+
+  // MazSocialMarket Catalog Picker States
+  const [showProviderCatalogPicker, setShowProviderCatalogPicker] = useState<boolean>(false);
+  const [providerCatalogServices, setProviderCatalogServices] = useState<ProviderCatalogServiceItem[]>([]);
+  const [isLoadingProviderCatalog, setIsLoadingProviderCatalog] = useState<boolean>(false);
+  const [providerCatalogError, setProviderCatalogError] = useState<string | null>(null);
+  const [providerCatalogSearch, setProviderCatalogSearch] = useState<string>("");
 
   // Live calculator test quantity
   const [testQuantity, setTestQuantity] = useState<string>("3250");
@@ -272,6 +283,7 @@ export const ConfigView: React.FC = () => {
   // Sync selected service form fields when selected service changes or TRM updates
   useEffect(() => {
     if (selectedServiceObj) {
+      setEditProviderServiceId(selectedServiceObj.providerServiceId || "");
       const baseCosts = getServiceBaseCosts(selectedServiceObj);
       const usdVal = selectedServiceObj.providerCostUSDPer1000;
       const hasUSD = usdVal !== undefined && usdVal !== null && !isNaN(usdVal) && usdVal > 0;
@@ -287,6 +299,38 @@ export const ConfigView: React.FC = () => {
       setEditPresetsStr(baseCosts.presets.join(", "));
     }
   }, [selectedServiceObj, trmState.valor]);
+
+  const handleOpenProviderCatalog = async (forceRefresh = false) => {
+    setShowProviderCatalogPicker(true);
+    setProviderCatalogError(null);
+    if (!forceRefresh && providerCatalogServices.length > 0) return;
+    setIsLoadingProviderCatalog(true);
+    try {
+      const res = await fetchProviderServicesCatalog(forceRefresh);
+      if (res.success && Array.isArray(res.services)) {
+        setProviderCatalogServices(res.services);
+      } else {
+        setProviderCatalogError(res.error || "No se pudo cargar el catálogo de MazSocialMarket.");
+      }
+    } catch (err: any) {
+      setProviderCatalogError(err?.message || "Error al consultar el catálogo del proveedor.");
+    } finally {
+      setIsLoadingProviderCatalog(false);
+    }
+  };
+
+  const filteredProviderCatalog = useMemo(() => {
+    const q = providerCatalogSearch.trim().toLowerCase();
+    if (!q) return providerCatalogServices.slice(0, 60);
+    return providerCatalogServices
+      .filter(
+        (item) =>
+          item.service.toLowerCase().includes(q) ||
+          item.name.toLowerCase().includes(q) ||
+          item.category.toLowerCase().includes(q)
+      )
+      .slice(0, 60);
+  }, [providerCatalogServices, providerCatalogSearch]);
 
   // Handler when user changes USD cost field
   const handleUSDChange = (val: string) => {
@@ -381,6 +425,7 @@ export const ConfigView: React.FC = () => {
       id: srvId,
       socialNetworkId: selectedSocialId,
       name: newServiceName.trim(),
+      providerServiceId: newServiceProviderId.trim() || undefined,
       providerCostPer1000: cost1000,
       providerCostUSDPer1000: !isNaN(costUSD1000) && costUSD1000 > 0 ? costUSD1000 : undefined,
       suggestedPricePer1000: price1000,
@@ -396,6 +441,7 @@ export const ConfigView: React.FC = () => {
     try {
       await addService(newSrv);
       setNewServiceName("");
+      setNewServiceProviderId("");
       setNewServiceCostUSDPer1000("");
       setShowAddServiceForm(false);
       setSelectedServiceId(srvId);
@@ -458,6 +504,7 @@ export const ConfigView: React.FC = () => {
     try {
       await updateService({
         ...selectedServiceObj,
+        providerServiceId: editProviderServiceId.trim() || undefined,
         providerCostPer1000: pCost,
         providerCostUSDPer1000: finalCostUSD,
         suggestedPricePer1000: sPrice,
@@ -1281,6 +1328,20 @@ export const ConfigView: React.FC = () => {
                             }`}
                           />
                         </div>
+                        <div>
+                          <label className={`block text-[9px] font-semibold uppercase ${
+                            isDarkMode ? "text-slate-400" : "text-gray-500"
+                          }`}>ID Servicio en MazSocialMarket (Opcional)</label>
+                          <input
+                            type="text"
+                            value={newServiceProviderId}
+                            onChange={(e) => setNewServiceProviderId(e.target.value)}
+                            placeholder="Ej. 1425 (Para enviar orden en 1 clic)"
+                            className={`w-full px-2 py-1 border rounded text-xs font-mono ${
+                              isDarkMode ? "bg-slate-900 border-slate-700 text-white placeholder-slate-500" : "bg-white border-gray-200 text-gray-900"
+                            }`}
+                          />
+                        </div>
                         <div className="grid grid-cols-3 gap-1.5">
                           <div>
                             <label className={`block text-[9px] font-semibold uppercase ${
@@ -1376,8 +1437,17 @@ export const ConfigView: React.FC = () => {
                               onClick={() => setSelectedServiceId(srv.id)}
                               className="flex-1 text-left cursor-pointer space-y-0.5"
                             >
-                              <div className={`font-bold ${isSelected ? (isDarkMode ? "text-indigo-300" : "text-indigo-900") : isDarkMode ? "text-white" : "text-gray-900"}`}>
-                                {srv.name}
+                              <div className={`font-bold flex items-center gap-1.5 flex-wrap ${isSelected ? (isDarkMode ? "text-indigo-300" : "text-indigo-900") : isDarkMode ? "text-white" : "text-gray-900"}`}>
+                                <span>{srv.name}</span>
+                                {srv.providerServiceId && (
+                                  <span className={`text-[9px] font-mono px-1.5 py-0.2 rounded border ${
+                                    isDarkMode
+                                      ? "bg-indigo-900/60 border-indigo-700 text-indigo-300"
+                                      : "bg-indigo-50 border-indigo-200 text-indigo-700"
+                                  }`}>
+                                    ID #{srv.providerServiceId}
+                                  </span>
+                                )}
                               </div>
                               <div className={`text-[10px] font-mono flex items-center gap-2 ${
                                 isDarkMode ? "text-slate-400" : "text-gray-500"
@@ -1571,6 +1641,149 @@ export const ConfigView: React.FC = () => {
                         <p className={`text-[10px] mt-1 ${isDarkMode ? "text-slate-400" : "text-gray-400"}`}>
                           Los botones rápidos de selección que aparecerán al crear un comprobante.
                         </p>
+                      </div>
+
+                      {/* MazSocialMarket Service ID Linker (Option 6 - Direct 1-click order creation) */}
+                      <div className={`p-3.5 rounded-xl border space-y-2.5 ${
+                        isDarkMode ? "bg-indigo-950/30 border-indigo-800/70" : "bg-indigo-50/50 border-indigo-200/80"
+                      }`}>
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                          <div>
+                            <label className={`block text-[11px] font-bold uppercase tracking-wider flex items-center gap-1.5 ${
+                              isDarkMode ? "text-indigo-300" : "text-indigo-900"
+                            }`}>
+                              <Hash className="w-3.5 h-3.5 text-indigo-500" />
+                              ID de Servicio en MazSocialMarket (Para ordenar directo en 1 clic)
+                            </label>
+                            <p className={`text-[10px] mt-0.5 ${isDarkMode ? "text-slate-400" : "text-gray-500"}`}>
+                              Vincula el ID numérico del servicio en MazSocialMarket para crear el pedido y emitir el comprobante automáticamente.
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => handleOpenProviderCatalog(false)}
+                            className={`px-3 py-1.5 rounded-lg text-[11px] font-bold border transition cursor-pointer shrink-0 flex items-center gap-1.5 ${
+                              isDarkMode
+                                ? "bg-indigo-600/20 hover:bg-indigo-600/30 border-indigo-500/50 text-indigo-300"
+                                : "bg-white hover:bg-indigo-50 border-indigo-200 text-indigo-700 shadow-2xs"
+                            }`}
+                          >
+                            <Sparkles className="w-3.5 h-3.5 text-indigo-500" />
+                            <span>Buscar en Catálogo MazSocialMarket</span>
+                          </button>
+                        </div>
+
+                        <div className="flex items-center gap-2">
+                          <input
+                            type="text"
+                            value={editProviderServiceId}
+                            onChange={(e) => setEditProviderServiceId(e.target.value)}
+                            placeholder="Ej. 1425 (ID numérico del servicio en MazSocialMarket)"
+                            className={`block w-full sm:w-72 px-3 py-1.5 border rounded-lg text-xs font-mono font-bold transition focus:outline-hidden focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 ${
+                              isDarkMode ? "bg-slate-900 border-slate-700 text-white placeholder-slate-500" : "bg-white border-gray-200 text-gray-900"
+                            }`}
+                          />
+                          {editProviderServiceId && (
+                            <span className={`text-[10px] font-mono font-bold px-2 py-1 rounded border ${
+                              isDarkMode ? "bg-emerald-950/60 border-emerald-800 text-emerald-300" : "bg-emerald-50 border-emerald-200 text-emerald-700"
+                            }`}>
+                              Vinculado: #{editProviderServiceId}
+                            </span>
+                          )}
+                        </div>
+
+                        {showProviderCatalogPicker && (
+                          <div className={`mt-2 p-3 rounded-xl border space-y-2.5 ${
+                            isDarkMode ? "bg-slate-900 border-slate-700" : "bg-white border-gray-200 shadow-sm"
+                          }`}>
+                            <div className="flex items-center justify-between gap-2">
+                              <input
+                                type="text"
+                                value={providerCatalogSearch}
+                                onChange={(e) => setProviderCatalogSearch(e.target.value)}
+                                placeholder="Buscar por ID, nombre o categoría (ej. Instagram Seguidores, TikTok Likes)..."
+                                className={`flex-1 px-3 py-1.5 border rounded-lg text-xs ${
+                                  isDarkMode ? "bg-slate-800 border-slate-700 text-white placeholder-slate-400" : "bg-gray-50 border-gray-200 text-gray-800"
+                                }`}
+                              />
+                              <button
+                                type="button"
+                                onClick={() => handleOpenProviderCatalog(true)}
+                                disabled={isLoadingProviderCatalog}
+                                className={`p-1.5 rounded-lg border text-xs cursor-pointer ${
+                                  isDarkMode ? "border-slate-700 text-slate-300 hover:bg-slate-800" : "border-gray-200 text-gray-600 hover:bg-gray-100"
+                                }`}
+                                title="Recargar catálogo"
+                              >
+                                <RefreshCw className={`w-3.5 h-3.5 ${isLoadingProviderCatalog ? "animate-spin" : ""}`} />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setShowProviderCatalogPicker(false)}
+                                className={`p-1.5 rounded-lg border text-xs cursor-pointer ${
+                                  isDarkMode ? "border-slate-700 text-slate-300 hover:bg-slate-800" : "border-gray-200 text-gray-600 hover:bg-gray-100"
+                                }`}
+                                title="Cerrar catálogo"
+                              >
+                                <X className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+
+                            {isLoadingProviderCatalog ? (
+                              <div className="py-6 text-center text-xs text-indigo-400 flex items-center justify-center gap-2">
+                                <RefreshCw className="w-4 h-4 animate-spin" />
+                                <span>Consultando catálogo oficial en MazSocialMarket...</span>
+                              </div>
+                            ) : providerCatalogError ? (
+                              <div className="p-2.5 rounded-lg bg-rose-500/10 border border-rose-500/30 text-rose-400 text-xs">
+                                {providerCatalogError}
+                              </div>
+                            ) : (
+                              <div className="max-h-56 overflow-y-auto divide-y divide-slate-800/40 border rounded-lg">
+                                {filteredProviderCatalog.length === 0 ? (
+                                  <div className="py-4 text-center text-xs text-gray-400">
+                                    No se encontraron servicios con ese filtro.
+                                  </div>
+                                ) : (
+                                  filteredProviderCatalog.map((item) => (
+                                    <button
+                                      key={item.service}
+                                      type="button"
+                                      onClick={() => {
+                                        setEditProviderServiceId(item.service);
+                                        if (item.rate > 0) {
+                                          handleUSDChange(String(item.rate));
+                                        }
+                                        setShowProviderCatalogPicker(false);
+                                      }}
+                                      className={`w-full text-left px-3 py-2 text-xs flex items-center justify-between gap-2 transition cursor-pointer ${
+                                        isDarkMode ? "hover:bg-slate-800 text-slate-200" : "hover:bg-indigo-50/70 text-gray-800"
+                                      }`}
+                                    >
+                                      <div className="min-w-0 flex-1">
+                                        <div className="font-bold truncate">
+                                          <span className="font-mono text-indigo-400 mr-1.5">#{item.service}</span>
+                                          {item.name}
+                                        </div>
+                                        <div className={`text-[10px] truncate ${isDarkMode ? "text-slate-400" : "text-gray-500"}`}>
+                                          {item.category} • Mín: {item.min.toLocaleString()} / Máx: {item.max.toLocaleString()}
+                                        </div>
+                                      </div>
+                                      <div className="text-right font-mono shrink-0">
+                                        <div className="font-bold text-emerald-500">${item.rate} USD / 1K</div>
+                                        {trmState.valor && (
+                                          <div className="text-[10px] text-gray-400">
+                                            ≈ {formatCOP(Math.round(item.rate * trmState.valor))}
+                                          </div>
+                                        )}
+                                      </div>
+                                    </button>
+                                  ))
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        )}
                       </div>
 
                       <div className="flex items-center justify-between pt-1">

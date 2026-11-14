@@ -68,11 +68,24 @@ export interface Service {
   id: string;
   socialNetworkId: string;
   name: string; // e.g., 'Seguidores', 'Likes'
+  providerServiceId?: string; // ID del servicio en MazSocialMarket para crear órdenes con action=add
   providerCostPer1000?: number; // Base provider cost per 1,000 units (COP)
   providerCostUSDPer1000?: number; // Base provider cost per 1,000 units (USD)
   suggestedPricePer1000?: number; // Base suggested selling price per 1,000 units (COP)
   customPresets?: number[]; // Quick preset quantities e.g. [1000, 2000, 5000, 10000]
   quantities?: ServiceQuantity[]; // Optional array for backward compatibility
+}
+
+export interface ProviderCatalogServiceItem {
+  service: string;
+  name: string;
+  type: string;
+  category: string;
+  rate: number;
+  min: number;
+  max: number;
+  refill?: boolean;
+  cancel?: boolean;
 }
 
 export interface ReceiptItem {
@@ -100,6 +113,11 @@ export interface ReceiptItem {
   targetAccount?: string; // Cuenta de Instagram o URL del cliente (ej. @tienda o https://instagram.com/tienda)
   startCount?: number | null; // Conteo inicial verificado al momento del pedido
   currentCount?: number | null; // Conteo más reciente verificado en vivo
+  remains?: number | null; // Cantidad restante reportada por proveedor
+  delivered?: number | null; // Cantidad entregada calculada
+  mappedStatus?: ReceiptStatus; // Estado sincronizado del ítem
+  rawStatus?: string; // Estado textual reportado por el proveedor
+  lastSyncedAt?: string; // Última fecha ISO de sincronización del ítem
 }
 
 export interface Receipt {
@@ -1268,8 +1286,162 @@ export function sanitizePublicReceiptItem(item: Partial<ReceiptItem>, fallbackId
   if (item.targetAccount !== undefined) pub.targetAccount = item.targetAccount;
   if (item.startCount !== undefined) pub.startCount = item.startCount;
   if (item.currentCount !== undefined) pub.currentCount = item.currentCount;
+  if (item.remains !== undefined) pub.remains = item.remains;
+  if (item.delivered !== undefined) pub.delivered = item.delivered;
+  if (item.mappedStatus !== undefined) pub.mappedStatus = item.mappedStatus;
+  if (item.rawStatus !== undefined) pub.rawStatus = item.rawStatus;
+  if (item.lastSyncedAt !== undefined) pub.lastSyncedAt = item.lastSyncedAt;
 
   return pub;
+}
+
+/**
+ * Merges MazSocialMarket sync results into receipt services so public tracking
+ * always has up-to-date customer-facing metrics (startCount, remains, delivered, status).
+ */
+export function mergeProviderResultsIntoServices(
+  services: ReceiptItem[],
+  providerResults: ProviderOrderSyncResult[]
+): {
+  services: ReceiptItem[];
+  metricsChanged: boolean;
+  determinedStatus: "completado" | "en_proceso" | "parcial" | "procesando" | "cancelado" | null;
+  rawStatusSummary: string;
+} {
+  const resultMap = new Map<string, ProviderOrderSyncResult>();
+  (providerResults || []).forEach((res) => {
+    if (res && res.orderId) {
+      resultMap.set(String(res.orderId).replace(/^#/, "").trim(), res);
+    }
+  });
+
+  const foundAll: ProviderOrderSyncResult[] = [];
+  let metricsChanged = false;
+  const nowIso = new Date().toISOString();
+
+  const updatedServices = (services || []).map((item) => {
+    const itemNumericIds = getItemOrderIds(item)
+      .filter((id) => !/^PED-\d+$/i.test(id.trim()))
+      .flatMap((id) => id.match(/\d{3,}/g) || []);
+
+    const matched = itemNumericIds
+      .map((id) => resultMap.get(id))
+      .filter((r): r is ProviderOrderSyncResult => Boolean(r && r.found));
+
+    if (matched.length === 0) {
+      return item;
+    }
+
+    matched.forEach((m) => foundAll.push(m));
+
+    const allCompleted = matched.every((m) => m.mappedStatus === "completado");
+    const anyPartial = matched.some((m) => m.mappedStatus === "parcial");
+    const anyProcessing = matched.some((m) => m.mappedStatus === "procesando");
+    const anyInProcess = matched.some((m) => m.mappedStatus === "en_proceso");
+    const anyCanceled = matched.some((m) => m.mappedStatus === "cancelado");
+
+    let itemMappedStatus: ReceiptStatus = "en_proceso";
+    if (allCompleted) itemMappedStatus = "completado";
+    else if (anyPartial) itemMappedStatus = "parcial";
+    else if (anyProcessing) itemMappedStatus = "procesando";
+    else if (anyInProcess) itemMappedStatus = "en_proceso";
+    else if (anyCanceled) itemMappedStatus = "cancelado";
+
+    const firstStartRaw = matched[0]?.startCount;
+    const parsedProviderStart =
+      firstStartRaw !== undefined &&
+      firstStartRaw !== null &&
+      String(firstStartRaw).trim() !== "" &&
+      !isNaN(Number(firstStartRaw))
+        ? Number(firstStartRaw)
+        : null;
+
+    const nextStartCount =
+      item.startCount !== undefined && item.startCount !== null
+        ? Number(item.startCount)
+        : parsedProviderStart;
+
+    const numericRemainsList = matched
+      .map((m) =>
+        m.remains !== undefined &&
+        m.remains !== null &&
+        String(m.remains).trim() !== "" &&
+        !isNaN(Number(m.remains))
+          ? Number(m.remains)
+          : null
+      );
+    const hasAllRemains =
+      numericRemainsList.length > 0 && numericRemainsList.every((v) => v !== null);
+
+    const qty = Number(item.quantity) || 0;
+    let nextRemains: number | null =
+      itemMappedStatus === "completado"
+        ? 0
+        : hasAllRemains
+        ? numericRemainsList.reduce<number>((sum, v) => sum + (v || 0), 0)
+        : item.remains ?? null;
+
+    if (nextRemains !== null && nextRemains < 0) nextRemains = 0;
+
+    let nextDelivered: number | null = item.delivered ?? null;
+    if (itemMappedStatus === "completado") {
+      nextDelivered = qty > 0 ? qty : null;
+    } else if (nextRemains !== null && qty > 0) {
+      nextDelivered = Math.max(0, qty - nextRemains);
+    }
+
+    const nextRawStatus = matched
+      .map((m) => m.rawStatus)
+      .filter(Boolean)
+      .join(", ");
+
+    if (
+      item.mappedStatus !== itemMappedStatus ||
+      (nextStartCount !== null && item.startCount !== nextStartCount) ||
+      (nextRemains !== null && item.remains !== nextRemains) ||
+      (nextDelivered !== null && item.delivered !== nextDelivered) ||
+      (nextRawStatus && item.rawStatus !== nextRawStatus)
+    ) {
+      metricsChanged = true;
+    }
+
+    const nextItem: ReceiptItem = {
+      ...item,
+      mappedStatus: itemMappedStatus,
+      rawStatus: nextRawStatus || item.rawStatus,
+      lastSyncedAt: nowIso,
+    };
+    if (nextStartCount !== null) nextItem.startCount = nextStartCount;
+    if (nextRemains !== null) nextItem.remains = nextRemains;
+    if (nextDelivered !== null) nextItem.delivered = nextDelivered;
+
+    return nextItem;
+  });
+
+  let determinedStatus: "completado" | "en_proceso" | "parcial" | "procesando" | "cancelado" | null = null;
+  if (foundAll.length > 0) {
+    const allCompleted = foundAll.every((r) => r.mappedStatus === "completado");
+    const anyPartial = foundAll.some((r) => r.mappedStatus === "parcial");
+    const anyProcessing = foundAll.some((r) => r.mappedStatus === "procesando");
+    const anyInProcess = foundAll.some((r) => r.mappedStatus === "en_proceso");
+    const anyCanceled = foundAll.some((r) => r.mappedStatus === "cancelado");
+
+    if (allCompleted) determinedStatus = "completado";
+    else if (anyPartial) determinedStatus = "parcial";
+    else if (anyProcessing) determinedStatus = "procesando";
+    else if (anyInProcess) determinedStatus = "en_proceso";
+    else if (anyCanceled) determinedStatus = "cancelado";
+    else determinedStatus = "en_proceso";
+  }
+
+  const rawStatusSummary = foundAll.map((f) => `#${f.orderId}: ${f.rawStatus}`).join(", ");
+
+  return {
+    services: updatedServices,
+    metricsChanged,
+    determinedStatus,
+    rawStatusSummary,
+  };
 }
 
 /**

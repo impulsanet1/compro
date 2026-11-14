@@ -5,7 +5,7 @@
 
 import React, { useRef, useState, useEffect, useMemo } from "react";
 import { X, ShieldCheck, Edit3, Save, Trash2, ShieldAlert, Calendar, ChevronDown, ChevronUp, MessageSquare, Send, PhoneCall, ExternalLink, Bell, Plus, Check, RotateCcw, AlertCircle, Clock, Hash, RefreshCw, QrCode, Instagram, Download, Zap } from "lucide-react";
-import { Receipt, ReceiptItem, ReceiptStatus, getNormalizedStatus, getItemOrderIds, getItemOrderIdDisplay, getOrderIdTypeLabel, resolveReceiptWarranty, ProviderOrderSyncResult, formatProviderStatus } from "../types";
+import { Receipt, ReceiptItem, ReceiptStatus, getNormalizedStatus, getItemOrderIds, getItemOrderIdDisplay, getOrderIdTypeLabel, resolveReceiptWarranty, ProviderOrderSyncResult, formatProviderStatus, mergeProviderResultsIntoServices } from "../types";
 import { motion } from "motion/react";
 import { useApp } from "../context/AppContext";
 import { syncOrderWithProvider, saveProviderConfig } from "../services/providerApi";
@@ -1006,6 +1006,10 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({
               previousOrderId: undefined,
               resendDate: undefined,
               resendNote: undefined,
+              mappedStatus: undefined,
+              rawStatus: undefined,
+              remains: null,
+              delivered: null,
             };
           }
           return {
@@ -1019,6 +1023,10 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({
                 : s.previousOrderId || undefined,
             resendDate: new Date().toISOString(),
             resendNote: quickResendNote.trim() ? quickResendNote.trim() : undefined,
+            mappedStatus: undefined,
+            rawStatus: undefined,
+            remains: null,
+            delivered: null,
           };
         }
         return s;
@@ -1089,26 +1097,17 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({
         setSyncResults(results);
         setSyncIsSimulated(Boolean(response.simulated));
 
-        // Automatically synchronize receipt status if valid provider statuses were returned
-        const foundItems = results.filter((r) => r.found);
-        if (foundItems.length > 0) {
-          const allCompleted = foundItems.every((r) => r.mappedStatus === "completado");
-          const anyPartial = foundItems.some((r) => r.mappedStatus === "parcial");
-          const anyProcessing = foundItems.some((r) => r.mappedStatus === "procesando");
-          const anyInProcess = foundItems.some((r) => r.mappedStatus === "en_proceso");
-          const anyCanceled = foundItems.some((r) => r.mappedStatus === "cancelado");
+        const {
+          services: mergedServices,
+          metricsChanged,
+          determinedStatus,
+          rawStatusSummary,
+        } = mergeProviderResultsIntoServices(receipt.services || [], results);
 
-          let determinedStatus: ReceiptStatus = "en_proceso";
-          if (allCompleted) determinedStatus = "completado";
-          else if (anyPartial) determinedStatus = "parcial";
-          else if (anyProcessing) determinedStatus = "procesando";
-          else if (anyInProcess) determinedStatus = "en_proceso";
-          else if (anyCanceled) determinedStatus = "cancelado";
-
+        if (determinedStatus) {
           const currentNorm = getNormalizedStatus(receipt.status);
           if (determinedStatus !== currentNorm) {
             const nowFormatted = new Date().toLocaleString("es-CO", { dateStyle: "short", timeStyle: "short" });
-            const summaryList = foundItems.map((r) => `#${r.orderId}: ${r.rawStatus}`).join(", ");
             const statusLabel =
               determinedStatus === "completado"
                 ? "Completado"
@@ -1119,16 +1118,22 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({
                 : determinedStatus === "cancelado"
                 ? "Cancelado"
                 : "En curso";
-            const noteEntry = `[${nowFormatted}] 📡 Sincronización API Proveedor: ${summaryList}. Estado actualizado automáticamente a "${statusLabel}".`;
+            const noteEntry = `[${nowFormatted}] 📡 Sincronización API Proveedor: ${rawStatusSummary}. Estado actualizado automáticamente a "${statusLabel}".`;
             const updatedNotes = editedInternalNotes ? `${editedInternalNotes}\n${noteEntry}` : noteEntry;
 
             await updateReceipt(receipt.id, {
               status: determinedStatus,
+              services: mergedServices,
               internalNotes: updatedNotes,
             });
             setEditedStatus(determinedStatus);
             setEditedInternalNotes(updatedNotes);
             setSyncSuccessMsg(`¡Estado actualizado automáticamente a "${statusLabel}" según el proveedor!`);
+          } else if (metricsChanged) {
+            await updateReceipt(receipt.id, {
+              services: mergedServices,
+            });
+            setSyncSuccessMsg("Métricas de entrega sincronizadas con el proveedor.");
           }
         }
       }
@@ -1168,6 +1173,41 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({
     }
   };
 
+  const buildServicesForStatusChange = (newStatus: ReceiptStatus): ReceiptItem[] => {
+    const nowIso = new Date().toISOString();
+    return (receipt.services || []).map((srv) => {
+      const qty = Number(srv.quantity) || 0;
+      if (newStatus === "completado") {
+        return {
+          ...srv,
+          mappedStatus: "completado",
+          remains: 0,
+          delivered: qty > 0 ? qty : (srv.delivered ?? null),
+          lastSyncedAt: nowIso,
+        };
+      }
+      if (newStatus === "cancelado") {
+        return {
+          ...srv,
+          mappedStatus: "cancelado",
+          lastSyncedAt: nowIso,
+        };
+      }
+      if (srv.mappedStatus === "completado") {
+        const nextMapped: ReceiptStatus =
+          newStatus === "garantia_en_proceso" ? "en_proceso" : newStatus;
+        return {
+          ...srv,
+          mappedStatus: nextMapped,
+          remains: srv.remains === 0 ? null : srv.remains,
+          delivered: srv.remains === 0 ? null : srv.delivered,
+          lastSyncedAt: nowIso,
+        };
+      }
+      return srv;
+    });
+  };
+
   const handleApplySyncToReceipt = async (targetStatus: "procesando" | "en_proceso" | "parcial" | "completado" | "cancelado") => {
     setIsApplyingSync(true);
     try {
@@ -1187,8 +1227,21 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({
       const noteEntry = `[${nowFormatted}] 📡 Sincronización API Proveedor${simTag}: ${summaryList}. Estado actualizado a "${statusLabel}".`;
       const updatedNotes = editedInternalNotes ? `${editedInternalNotes}\n${noteEntry}` : noteEntry;
 
+      const { services: mergedServices } = mergeProviderResultsIntoServices(receipt.services || [], syncResults);
+      const finalServices =
+        targetStatus === "completado"
+          ? mergedServices.map((srv) => ({
+              ...srv,
+              mappedStatus: "completado" as const,
+              remains: 0,
+              delivered: Number(srv.quantity) > 0 ? Number(srv.quantity) : (srv.delivered ?? null),
+              lastSyncedAt: new Date().toISOString(),
+            }))
+          : mergedServices;
+
       await updateReceipt(receipt.id, {
         status: targetStatus,
+        services: finalServices,
         internalNotes: updatedNotes
       });
 
@@ -1241,7 +1294,10 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({
                       const newStatus = e.target.value as ReceiptStatus;
                       setEditedStatus(newStatus);
                       try {
-                        await updateReceipt(receipt.id, { status: newStatus });
+                        await updateReceipt(receipt.id, {
+                          status: newStatus,
+                          services: buildServicesForStatusChange(newStatus),
+                        });
                       } catch (err) {
                         console.error("Error updating status:", err);
                       }
@@ -1345,7 +1401,10 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({
                         type="button"
                         onClick={async () => {
                           try {
-                            await updateReceipt(receipt.id, { status: "cancelado" });
+                            await updateReceipt(receipt.id, {
+                              status: "cancelado",
+                              services: buildServicesForStatusChange("cancelado"),
+                            });
                             setEditedStatus("cancelado");
                             setShowCancelConfirm(false);
                           } catch (err: any) {
@@ -1495,10 +1554,13 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({
                   <select
                     value={editedStatus}
                     onChange={async (e) => {
-                      const newStatus = e.target.value as any;
+                      const newStatus = e.target.value as ReceiptStatus;
                       setEditedStatus(newStatus);
                       try {
-                        await updateReceipt(receipt.id, { status: newStatus });
+                        await updateReceipt(receipt.id, {
+                          status: newStatus,
+                          services: buildServicesForStatusChange(newStatus),
+                        });
                       } catch (err) {
                         console.error("Error updating status:", err);
                       }

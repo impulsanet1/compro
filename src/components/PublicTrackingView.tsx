@@ -6,8 +6,8 @@
 import React, { useState, useEffect } from "react";
 import { doc, getDoc } from "firebase/firestore";
 import { db } from "../firebase";
-import { Receipt, ReceiptItem, getItemOrderIds, formatProviderStatus } from "../types";
-import { callBackendApi } from "../services/providerApi";
+import { Receipt, ReceiptItem, ReceiptStatus, getItemOrderIds, formatProviderStatus, getNormalizedStatus } from "../types";
+import { callBackendApi, createTimeoutSignal } from "../services/providerApi";
 import { handleFirestoreError, OperationType } from "../utils/firestoreErrorHandler";
 import {
   CheckCircle2,
@@ -35,7 +35,7 @@ interface ItemTrackingMetrics {
   found: boolean;
   status: string;
   rawStatus?: string;
-  mappedStatus: "en_proceso" | "procesando" | "parcial" | "completado" | "cancelado" | "desconocido";
+  mappedStatus: "en_proceso" | "procesando" | "parcial" | "completado" | "cancelado" | "garantia_en_proceso" | "desconocido";
   startCount: number | null;
   remains: number | null;
   delivered: number | null;
@@ -193,6 +193,7 @@ export const PublicTrackingView: React.FC<PublicTrackingViewProps> = ({
   const [receipt, setReceipt] = useState<Receipt | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [liveMetrics, setLiveMetrics] = useState<Record<string, ItemTrackingMetrics>>({});
+  const [liveConfigured, setLiveConfigured] = useState<boolean | null>(null);
   const [refreshing, setRefreshing] = useState<boolean>(false);
   const [lastUpdated, setLastUpdated] = useState<Date>(new Date());
   const [businessName, setBusinessName] = useState<string>("ImpulsaNet");
@@ -273,12 +274,15 @@ export const PublicTrackingView: React.FC<PublicTrackingViewProps> = ({
     const orderIds = Array.from(new Set(rawOrderIds)).slice(0, 10);
     if (orderIds.length === 0) {
       setLiveMetrics({});
+      setLiveConfigured(null);
       return;
     }
 
+    const timeout = createTimeoutSignal(15000);
     try {
       const data = await callBackendApi<{
         success?: boolean;
+        liveConfigured?: boolean;
         tracking?: ItemTrackingMetrics[];
         error?: string;
       }>("tracking/customer-status", {
@@ -293,8 +297,12 @@ export const PublicTrackingView: React.FC<PublicTrackingViewProps> = ({
             startCount: item.startCount,
           })),
         }),
-        signal: AbortSignal.timeout(15000),
+        signal: timeout.signal,
       });
+
+      if (typeof data?.liveConfigured === "boolean") {
+        setLiveConfigured(data.liveConfigured);
+      }
 
       if (data?.success && Array.isArray(data.tracking)) {
         const metricsMap: Record<string, ItemTrackingMetrics> = {};
@@ -321,6 +329,8 @@ export const PublicTrackingView: React.FC<PublicTrackingViewProps> = ({
         fallbackMap[id] = buildUnknownMetrics(id);
       });
       setLiveMetrics(fallbackMap);
+    } finally {
+      timeout.cleanup();
     }
   };
 
@@ -347,9 +357,18 @@ export const PublicTrackingView: React.FC<PublicTrackingViewProps> = ({
     setRefreshing(false);
   };
 
-  // Helper for overall status badge
+  // Helper for overall status badge (normalized across legacy & current statuses)
   const getStatusBadge = (status?: string) => {
-    const s = (status || "").toLowerCase();
+    const rawLower = (status || "").toLowerCase().trim();
+    if (rawLower === "desconocido") {
+      return (
+        <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-amber-50 text-amber-800 border border-amber-300">
+          <Clock className="w-4 h-4 text-amber-600" />
+          Consultando
+        </span>
+      );
+    }
+    const s = getNormalizedStatus(status);
     if (s === "completado") {
       return (
         <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-emerald-50 text-emerald-800 border border-emerald-300">
@@ -390,14 +409,6 @@ export const PublicTrackingView: React.FC<PublicTrackingViewProps> = ({
         </span>
       );
     }
-    if (s === "desconocido") {
-      return (
-        <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-amber-50 text-amber-800 border border-amber-300">
-          <Clock className="w-4 h-4 text-amber-600" />
-          Consultando
-        </span>
-      );
-    }
     return (
       <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-blue-50 text-blue-800 border border-blue-300">
         <Clock className="w-4 h-4 text-blue-600 animate-spin" />
@@ -405,6 +416,33 @@ export const PublicTrackingView: React.FC<PublicTrackingViewProps> = ({
       </span>
     );
   };
+
+  const baseReceiptStatus: ReceiptStatus = receipt ? getNormalizedStatus(receipt.status) : "en_proceso";
+
+  const effectiveHeroStatus: ReceiptStatus = (() => {
+    if (!receipt) return "en_proceso";
+    const allNumericIds = Array.from(
+      new Set(
+        (receipt.services || [])
+          .flatMap((it) => getItemOrderIds(it))
+          .map((oid) => (oid || "").replace(/^#/, "").trim())
+          .filter((oid) => /^\d{1,15}$/.test(oid))
+      )
+    );
+    const matchedLive = allNumericIds
+      .map((oid) => liveMetrics[oid])
+      .filter((m): m is ItemTrackingMetrics => Boolean(m && m.found));
+
+    if (allNumericIds.length > 0 && matchedLive.length === allNumericIds.length) {
+      if (matchedLive.every((m) => m.mappedStatus === "completado")) return "completado";
+      if (baseReceiptStatus === "garantia_en_proceso") return "garantia_en_proceso";
+      if (matchedLive.some((m) => m.mappedStatus === "parcial")) return "parcial";
+      if (matchedLive.some((m) => m.mappedStatus === "procesando")) return "procesando";
+      if (matchedLive.some((m) => m.mappedStatus === "en_proceso")) return "en_proceso";
+      if (matchedLive.some((m) => m.mappedStatus === "cancelado")) return "cancelado";
+    }
+    return baseReceiptStatus;
+  })();
 
   const folioNumber = receipt ? `IMP-${String(receipt.consecutive || 1).padStart(4, "0")}` : "";
 
@@ -518,15 +556,19 @@ export const PublicTrackingView: React.FC<PublicTrackingViewProps> = ({
                   <div className="mb-1 text-[11px] font-bold text-gray-400 uppercase tracking-wider">
                     Estado General
                   </div>
-                  {getStatusBadge(receipt.status)}
+                  {getStatusBadge(effectiveHeroStatus)}
                 </div>
               </div>
 
               {/* Live Info Banner */}
               <div className="mt-4 flex flex-wrap items-center justify-between gap-2 text-[11px] text-gray-500 bg-slate-50/80 rounded-xl p-3 border border-slate-200/60 font-medium">
                 <div className="flex items-center gap-1.5">
-                  <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
-                  <span>Sincronización en vivo con servidores de entrega</span>
+                  <span className={`w-2 h-2 rounded-full ${liveConfigured === true ? "bg-emerald-500 animate-pulse" : "bg-indigo-500"}`}></span>
+                  <span>
+                    {liveConfigured === true
+                      ? "Sincronización en vivo con servidores de entrega"
+                      : "Seguimiento oficial de tu comprobante ImpulsaNet"}
+                  </span>
                 </div>
                 <div>
                   Última consulta: {lastUpdated.toLocaleTimeString("es-ES", { hour: "2-digit", minute: "2-digit" })}
@@ -534,7 +576,7 @@ export const PublicTrackingView: React.FC<PublicTrackingViewProps> = ({
               </div>
             </div>
 
-            {/* Service Items with Live Tracking Metrics */}
+            {/* Service Items with Live + Persisted Tracking Metrics */}
             <div className="space-y-4">
               <h2 className="text-sm font-black text-gray-900 uppercase tracking-wider flex items-center gap-2 px-1">
                 <Package className="w-4 h-4 text-indigo-600" />
@@ -546,24 +588,121 @@ export const PublicTrackingView: React.FC<PublicTrackingViewProps> = ({
                   const validIds = getItemOrderIds(item)
                     .map((oid) => (oid || "").replace(/^#/, "").trim())
                     .filter((oid) => /^\d{1,15}$/.test(oid));
-                  const pId = validIds[0];
-                  const metrics = pId ? liveMetrics[pId] : null;
-                  const itemStatus: ItemTrackingMetrics["mappedStatus"] = metrics
-                    ? metrics.mappedStatus
-                    : receipt.status === "completado"
-                    ? "completado"
-                    : "desconocido";
+
+                  const matchedLive = validIds
+                    .map((oid) => liveMetrics[oid])
+                    .filter((m): m is ItemTrackingMetrics => Boolean(m && m.found));
+
+                  const firstLiveAttempt = validIds.length > 0 ? liveMetrics[validIds[0]] : undefined;
+                  const qty = Number(item.quantity) || 0;
+
+                  // Resolve authoritative item status:
+                  // 1. Live provider metrics when found: true
+                  // 2. Receipt's authoritative completed / canceled / garantia status or persisted item.mappedStatus
+                  // 3. Normalized receipt.status
+                  let itemStatus: ItemTrackingMetrics["mappedStatus"] = "desconocido";
+                  if (matchedLive.length > 0) {
+                    if (matchedLive.every((m) => m.mappedStatus === "completado")) {
+                      itemStatus = "completado";
+                    } else if (baseReceiptStatus === "garantia_en_proceso") {
+                      itemStatus = "garantia_en_proceso";
+                    } else if (matchedLive.some((m) => m.mappedStatus === "parcial")) {
+                      itemStatus = "parcial";
+                    } else if (matchedLive.some((m) => m.mappedStatus === "procesando")) {
+                      itemStatus = "procesando";
+                    } else if (matchedLive.some((m) => m.mappedStatus === "en_proceso")) {
+                      itemStatus = "en_proceso";
+                    } else if (matchedLive.some((m) => m.mappedStatus === "cancelado")) {
+                      itemStatus = "cancelado";
+                    } else {
+                      itemStatus = "en_proceso";
+                    }
+                  } else if (baseReceiptStatus === "completado") {
+                    itemStatus = "completado";
+                  } else if (baseReceiptStatus === "cancelado") {
+                    itemStatus = "cancelado";
+                  } else if (baseReceiptStatus === "garantia_en_proceso") {
+                    itemStatus = "garantia_en_proceso";
+                  } else if (
+                    item.mappedStatus === "completado" ||
+                    item.mappedStatus === "en_proceso" ||
+                    item.mappedStatus === "procesando" ||
+                    item.mappedStatus === "parcial" ||
+                    item.mappedStatus === "cancelado"
+                  ) {
+                    itemStatus = item.mappedStatus;
+                  } else if (
+                    baseReceiptStatus === "en_proceso" ||
+                    baseReceiptStatus === "procesando" ||
+                    baseReceiptStatus === "parcial"
+                  ) {
+                    itemStatus = baseReceiptStatus;
+                  } else {
+                    itemStatus = "desconocido";
+                  }
+
+                  const liveStart =
+                    matchedLive.find((m) => m.startCount !== null && m.startCount !== undefined)?.startCount ?? null;
+                  const resolvedStartCount: number | null =
+                    item.startCount !== null && item.startCount !== undefined
+                      ? Number(item.startCount)
+                      : liveStart !== null
+                      ? Number(liveStart)
+                      : receipt.services.length === 1 &&
+                        receipt.initialFollowers !== null &&
+                        receipt.initialFollowers !== undefined
+                      ? Number(receipt.initialFollowers)
+                      : null;
+
+                  const hasAllLiveRemains =
+                    matchedLive.length > 0 &&
+                    matchedLive.every((m) => typeof m.remains === "number" && !isNaN(m.remains));
+
+                  const resolvedRemains: number | null =
+                    itemStatus === "completado"
+                      ? 0
+                      : hasAllLiveRemains
+                      ? matchedLive.reduce((sum, m) => sum + Math.max(0, Number(m.remains) || 0), 0)
+                      : typeof item.remains === "number" && !isNaN(item.remains)
+                      ? Math.max(0, Number(item.remains))
+                      : null;
+
+                  const resolvedDelivered: number | null =
+                    itemStatus === "completado"
+                      ? qty > 0
+                        ? qty
+                        : null
+                      : resolvedRemains !== null && qty > 0
+                      ? Math.max(0, qty - resolvedRemains)
+                      : typeof item.delivered === "number" && !isNaN(item.delivered)
+                      ? Math.max(0, Number(item.delivered))
+                      : null;
+
                   const progress: number | null =
                     itemStatus === "completado"
                       ? 100
-                      : metrics && typeof metrics.progressPercent === "number"
-                      ? metrics.progressPercent
+                      : resolvedRemains !== null && qty > 0
+                      ? Math.min(100, Math.max(0, Math.round(((qty - resolvedRemains) / qty) * 100)))
+                      : resolvedDelivered !== null && qty > 0
+                      ? Math.min(100, Math.max(0, Math.round((resolvedDelivered / qty) * 100)))
                       : null;
+
+                  const rawStatusLabel =
+                    matchedLive.find((m) => m.status)?.status ||
+                    matchedLive.find((m) => m.rawStatus)?.rawStatus ||
+                    item.rawStatus;
+
+                  const estimatedDeliveryText =
+                    matchedLive.find((m) => m.estimatedDelivery)?.estimatedDelivery ||
+                    (itemStatus === "completado" ? "Pedido completado con éxito" : null);
+
                   const serviceTitle =
                     item.socialNetworkName &&
                     item.socialNetworkName.toLowerCase() !== (item.serviceName || "").toLowerCase()
                       ? `${item.socialNetworkName} - ${item.serviceName}`
                       : item.serviceName || item.socialNetworkName || "Servicio";
+
+                  const liveInstagramMetrics = matchedLive.find((m) => m.liveInstagram?.verified)?.liveInstagram;
 
                   return (
                     <div
@@ -596,6 +735,10 @@ export const PublicTrackingView: React.FC<PublicTrackingViewProps> = ({
                             <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-bold bg-rose-50 text-rose-800 border border-rose-300">
                               🔴 Cancelado
                             </span>
+                          ) : itemStatus === "garantia_en_proceso" ? (
+                            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-bold bg-amber-50 text-amber-800 border border-amber-300">
+                              🟡 Garantía en Proceso
+                            </span>
                           ) : itemStatus === "parcial" ? (
                             <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-bold bg-orange-50 text-orange-800 border border-orange-300">
                               🟠 Parcial
@@ -606,19 +749,19 @@ export const PublicTrackingView: React.FC<PublicTrackingViewProps> = ({
                             </span>
                           ) : (
                             <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-bold bg-blue-50 text-blue-800 border border-blue-300">
-                              🔵 {metrics?.status ? formatProviderStatus(metrics.status) : metrics?.rawStatus ? formatProviderStatus(metrics.rawStatus) : "Procesando"}
+                              🔵 {rawStatusLabel ? formatProviderStatus(rawStatusLabel) : itemStatus === "procesando" ? "Procesando" : "En Curso"}
                             </span>
                           )}
                         </div>
                       </div>
 
-                      {/* Unknown Status Notice OR Real Delivery Progress Bar */}
+                      {/* Unknown Status Notice OR Real Delivery Progress Bar OR Active Known Status Notice */}
                       {itemStatus === "desconocido" ? (
                         <div className="bg-amber-50/70 rounded-xl p-4 border border-amber-200/80 mb-4 space-y-3">
                           <div className="flex items-start gap-2.5 text-xs text-amber-900">
                             <Clock className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
                             <p className="font-medium leading-relaxed">
-                              {metrics?.estimatedDelivery || UNKNOWN_TRACKING_MESSAGE}
+                              {firstLiveAttempt?.estimatedDelivery || UNKNOWN_TRACKING_MESSAGE}
                             </p>
                           </div>
                           <div className="flex flex-wrap items-center gap-2 pt-1">
@@ -672,19 +815,69 @@ export const PublicTrackingView: React.FC<PublicTrackingViewProps> = ({
                             />
                           </div>
 
-                          {metrics?.estimatedDelivery && (
+                          {estimatedDeliveryText && (
                             <div className="mt-3 flex items-center justify-between text-xs text-gray-500">
                               <span className="flex items-center gap-1">
                                 <Clock className="w-3.5 h-3.5 text-gray-400" />
                                 Estado de entrega:
                               </span>
                               <span className="font-semibold text-gray-800">
-                                {metrics.estimatedDelivery}
+                                {estimatedDeliveryText}
                               </span>
                             </div>
                           )}
                         </div>
-                      ) : null}
+                      ) : (
+                        <div
+                          className={`rounded-xl p-3.5 border mb-4 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs ${
+                            itemStatus === "cancelado"
+                              ? "bg-rose-50/70 border-rose-200/80 text-rose-900"
+                              : itemStatus === "garantia_en_proceso"
+                              ? "bg-amber-50/70 border-amber-200/80 text-amber-900"
+                              : itemStatus === "parcial"
+                              ? "bg-orange-50/70 border-orange-200/80 text-orange-900"
+                              : "bg-blue-50/70 border-blue-200/80 text-blue-900"
+                          }`}
+                        >
+                          <div className="flex items-start gap-2">
+                            {itemStatus === "cancelado" ? (
+                              <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                            ) : (
+                              <Clock
+                                className={`w-4 h-4 shrink-0 mt-0.5 ${
+                                  itemStatus === "garantia_en_proceso"
+                                    ? "text-amber-600"
+                                    : itemStatus === "parcial"
+                                    ? "text-orange-600"
+                                    : "text-blue-600"
+                                }`}
+                              />
+                            )}
+                            <div>
+                              <p className="font-medium leading-relaxed">
+                                {itemStatus === "cancelado"
+                                  ? "Este servicio fue marcado como cancelado o está en revisión de garantía."
+                                  : itemStatus === "garantia_en_proceso"
+                                  ? "Tu garantía de reposición está radicada y en proceso para tu cuenta."
+                                  : itemStatus === "parcial"
+                                  ? "Se realizó una entrega parcial de este servicio. Si necesitas soporte sobre el saldo restante, contáctanos."
+                                  : "Tu pedido está en curso de entrega en nuestros servidores."}
+                              </p>
+                            </div>
+                          </div>
+                          {itemStatus === "cancelado" || itemStatus === "garantia_en_proceso" || itemStatus === "parcial" ? (
+                            <a
+                              href={getSupportWhatsappUrl()}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold text-emerald-700 bg-white hover:bg-emerald-50 border border-emerald-200 transition cursor-pointer shrink-0 self-start sm:self-center"
+                            >
+                              <MessageCircle className="w-3.5 h-3.5" />
+                              <span>Soporte WhatsApp</span>
+                            </a>
+                          ) : null}
+                        </div>
+                      )}
 
                       {/* Live Counter Metrics (Conteo Inicial, Cantidad, Restante) */}
                       <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
@@ -694,10 +887,8 @@ export const PublicTrackingView: React.FC<PublicTrackingViewProps> = ({
                             Conteo Inicial:
                           </span>
                           <span className="font-mono font-black text-sm text-gray-800 mt-0.5 block">
-                            {item.startCount !== null && item.startCount !== undefined
-                              ? Number(item.startCount).toLocaleString("es-ES")
-                              : metrics?.startCount !== null && metrics?.startCount !== undefined
-                              ? Number(metrics.startCount).toLocaleString("es-ES")
+                            {resolvedStartCount !== null && !isNaN(resolvedStartCount)
+                              ? resolvedStartCount.toLocaleString("es-ES")
                               : "—"}
                           </span>
                         </div>
@@ -708,7 +899,7 @@ export const PublicTrackingView: React.FC<PublicTrackingViewProps> = ({
                             Cantidad:
                           </span>
                           <span className="font-mono font-black text-sm text-indigo-700 mt-0.5 block">
-                            {Number(item.quantity || 0).toLocaleString("es-ES")}
+                            {qty.toLocaleString("es-ES")}
                           </span>
                         </div>
 
@@ -726,10 +917,8 @@ export const PublicTrackingView: React.FC<PublicTrackingViewProps> = ({
                                 : "text-blue-700"
                             }`}
                           >
-                            {itemStatus === "completado"
-                              ? Number(item.quantity || 0).toLocaleString("es-ES")
-                              : metrics?.delivered !== null && metrics?.delivered !== undefined
-                              ? Number(metrics.delivered).toLocaleString("es-ES")
+                            {resolvedDelivered !== null && !isNaN(resolvedDelivered)
+                              ? resolvedDelivered.toLocaleString("es-ES")
                               : "—"}
                           </span>
                         </div>
@@ -740,10 +929,8 @@ export const PublicTrackingView: React.FC<PublicTrackingViewProps> = ({
                             Restantes:
                           </span>
                           <span className="font-mono font-black text-sm text-gray-700 mt-0.5 block">
-                            {itemStatus === "completado"
-                              ? "0"
-                              : metrics?.remains !== null && metrics?.remains !== undefined
-                              ? Number(metrics.remains).toLocaleString("es-ES")
+                            {resolvedRemains !== null && !isNaN(resolvedRemains)
+                              ? resolvedRemains.toLocaleString("es-ES")
                               : "—"}
                           </span>
                         </div>
@@ -755,9 +942,13 @@ export const PublicTrackingView: React.FC<PublicTrackingViewProps> = ({
                         const rawTarget = item.targetAccount || receipt.targetAccount;
                         const targetUrl = resolveItemUrl(network, rawTarget);
                         const displayTarget = formatAccountDisplay(rawTarget);
-                        const hasLiveIg = Boolean(network === "instagram" && metrics?.liveInstagram?.verified && metrics.liveInstagram.currentFollowers !== null);
+                        const hasLiveIg = Boolean(
+                          network === "instagram" &&
+                          liveInstagramMetrics?.verified &&
+                          liveInstagramMetrics.currentFollowers !== null
+                        );
 
-                        if (!rawTarget && !metrics?.startCount && itemStatus !== "en_proceso") {
+                        if (!rawTarget && !resolvedStartCount && itemStatus !== "en_proceso") {
                           return null;
                         }
 
@@ -839,7 +1030,7 @@ export const PublicTrackingView: React.FC<PublicTrackingViewProps> = ({
                                 <div className="text-[11px] text-gray-600 truncate">
                                   {hasLiveIg ? (
                                     <span>
-                                      Perfil <strong className="text-purple-800">{displayTarget}</strong>: <strong className="font-mono text-purple-900 font-bold">{metrics?.liveInstagram?.currentFollowers?.toLocaleString('es-ES')}</strong> seguidores detectados en vivo.
+                                      Perfil <strong className="text-purple-800">{displayTarget}</strong>: <strong className="font-mono text-purple-900 font-bold">{liveInstagramMetrics?.currentFollowers?.toLocaleString('es-ES')}</strong> seguidores detectados en vivo.
                                     </span>
                                   ) : rawTarget ? (
                                     <span>

@@ -38,11 +38,12 @@ interface ClientsViewProps {
 }
 
 export const ClientsView: React.FC<ClientsViewProps> = ({ onSelectReceipt, onRepeatOrder }) => {
-  const { clients, receipts, supplierWarranties, updateClientTag, updateClient, reassignClientCode, resolveDuplicateClientCodes, separateReceiptToNewClient, isDarkMode } = useApp();
+  const { clients, receipts, supplierWarranties, socialNetworks, updateClientTag, updateClient, reassignClientCode, resolveDuplicateClientCodes, separateReceiptToNewClient, isDarkMode } = useApp();
   const formatCOP = (val: number) => "$" + Math.round(val).toLocaleString("es-CO");
 
   const [searchText, setSearchText] = useState("");
   const [warrantyFilter, setWarrantyFilter] = useState<"all" | "new_clients" | "eligible_10d" | "recent" | "active_warranty" | "with_history">("all");
+  const [repurchaseSocialFilter, setRepurchaseSocialFilter] = useState<string>("all");
   const [selectedClientId, setSelectedClientId] = useState<string | null>(null);
   const [copiedCode, setCopiedCode] = useState<string | null>(null);
   const [showRepurchaseModal, setShowRepurchaseModal] = useState(false);
@@ -76,7 +77,39 @@ export const ClientsView: React.FC<ClientsViewProps> = ({ onSelectReceipt, onRep
   // Reset page when search or filters change
   useEffect(() => {
     setCurrentPage(1);
-  }, [searchText, warrantyFilter]);
+  }, [searchText, warrantyFilter, repurchaseSocialFilter]);
+
+  const clientMatchesSocialNetwork = (actualReceipts: Receipt[], targetSn: { id: string; name: string }): boolean => {
+    const targetIdLower = targetSn.id.toLowerCase().trim();
+    const targetNameLower = targetSn.name.toLowerCase().trim();
+    return actualReceipts.some((r) => {
+      const receiptTarget = (r.targetAccount || "").toLowerCase();
+      return (r.services || []).some((srv) => {
+        const srvSnId = (srv.socialNetworkId || "").toLowerCase().trim();
+        const srvSnName = (srv.socialNetworkName || "").toLowerCase().trim();
+        const srvName = (srv.serviceName || "").toLowerCase().trim();
+        const itemTarget = (srv.targetAccount || receiptTarget).toLowerCase();
+
+        if (srvSnId && srvSnId === targetIdLower) return true;
+        if (srvSnName && (srvSnName === targetNameLower || srvSnName.includes(targetNameLower))) return true;
+        if (targetNameLower && srvName.includes(targetNameLower)) return true;
+
+        if (targetIdLower === "instagram" || targetNameLower.includes("instagram")) {
+          if (itemTarget.includes("instagram.com")) return true;
+        }
+        if (targetIdLower === "facebook" || targetNameLower.includes("facebook")) {
+          if (itemTarget.includes("facebook.com") || itemTarget.includes("fb.com") || itemTarget.includes("fb.watch")) return true;
+        }
+        if (targetIdLower === "tiktok" || targetNameLower.includes("tiktok")) {
+          if (itemTarget.includes("tiktok.com")) return true;
+        }
+        if (targetIdLower === "youtube" || targetNameLower.includes("youtube")) {
+          if (itemTarget.includes("youtube.com") || itemTarget.includes("youtu.be")) return true;
+        }
+        return false;
+      });
+    });
+  };
 
   // Search and enrich clients logic with fast O(1) receipt lookups
   const enrichedClients = useMemo(() => {
@@ -176,7 +209,16 @@ export const ClientsView: React.FC<ClientsViewProps> = ({ onSelectReceipt, onRep
 
       // Filter by warranty/promo eligibility tab
       if (warrantyFilter === "new_clients" && !c.isNewClient) return false;
-      if (warrantyFilter === "eligible_10d" && !c.isPromoEligible) return false;
+      if (warrantyFilter === "eligible_10d") {
+        if (!c.isPromoEligible) return false;
+        if (repurchaseSocialFilter !== "all") {
+          const targetSn = socialNetworks.find((sn) => sn.id === repurchaseSocialFilter) || {
+            id: repurchaseSocialFilter,
+            name: repurchaseSocialFilter,
+          };
+          if (!clientMatchesSocialNetwork(c.actualReceipts, targetSn)) return false;
+        }
+      }
       if (warrantyFilter === "recent" && !c.isRecentPurchase) return false;
       if (warrantyFilter === "active_warranty" && !c.hasActiveWarranty) return false;
       if (warrantyFilter === "with_history" && c.totalWarrantiesCount === 0) return false;
@@ -213,7 +255,7 @@ export const ClientsView: React.FC<ClientsViewProps> = ({ onSelectReceipt, onRep
       const numB = parseInt(b.computedCode, 10) || 0;
       return numB - numA;
     });
-  }, [enrichedClients, searchText, warrantyFilter]);
+  }, [enrichedClients, searchText, warrantyFilter, repurchaseSocialFilter, socialNetworks]);
 
   // Pagination for clients list to handle hundreds or thousands of clients smoothly
   const totalPages = Math.max(1, Math.ceil(filteredClients.length / pageSize));
@@ -233,15 +275,22 @@ export const ClientsView: React.FC<ClientsViewProps> = ({ onSelectReceipt, onRep
     const eligible10Days = totalBuyers.filter((c) => c.isPromoEligible);
     const recentPurchases = totalBuyers.filter((c) => !c.hasActiveWarranty && c.isRecentPurchase);
 
+    const eligibleBySocial = socialNetworks.map((sn) => ({
+      id: sn.id,
+      name: sn.name,
+      count: eligible10Days.filter((c) => clientMatchesSocialNetwork(c.actualReceipts, sn)).length,
+    }));
+
     return {
       total: totalBuyers.length,
       newClients: newClients.length,
       withActiveWarranty: withActiveWarranty.length,
       withWarrantyHistory: withWarrantyHistory.length,
       eligible10Days: eligible10Days.length,
-      recentPurchases: recentPurchases.length
+      recentPurchases: recentPurchases.length,
+      eligibleBySocial,
     };
-  }, [enrichedClients]);
+  }, [enrichedClients, socialNetworks]);
 
   // Auto select first client (most recent buyer) if none is selected
   useEffect(() => {
@@ -531,109 +580,168 @@ export const ClientsView: React.FC<ClientsViewProps> = ({ onSelectReceipt, onRep
       )}
 
       {/* Promotional & Warranty Eligibility Filter Banner */}
-      <div className={`p-3 rounded-2xl border flex flex-wrap items-center justify-between gap-3 ${
+      <div className={`p-3 rounded-2xl border space-y-2.5 ${
         isDarkMode ? "bg-slate-900/90 border-slate-800" : "bg-white border-gray-200"
       }`}>
-        <div className="flex items-center gap-2">
-          <span className={`text-xs font-bold ${isDarkMode ? "text-slate-300" : "text-gray-700"}`}>
-            Filtro de Promociones:
-          </span>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <span className={`text-xs font-bold ${isDarkMode ? "text-slate-300" : "text-gray-700"}`}>
+              Filtro de Promociones:
+            </span>
+          </div>
+
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <button
+              type="button"
+              onClick={() => {
+                setWarrantyFilter("all");
+                setRepurchaseSocialFilter("all");
+              }}
+              className={`px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer ${
+                warrantyFilter === "all"
+                  ? "bg-indigo-600 text-white shadow-xs"
+                  : isDarkMode
+                  ? "bg-slate-800 text-slate-300 hover:bg-slate-700"
+                  : "bg-gray-100 text-gray-700 hover:bg-gray-200"
+              }`}
+            >
+              Todos ({clientsWarrantyStats.total})
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setWarrantyFilter("new_clients");
+                setRepurchaseSocialFilter("all");
+              }}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer ${
+                warrantyFilter === "new_clients"
+                  ? "bg-teal-600 text-white shadow-xs"
+                  : isDarkMode
+                  ? "bg-teal-950/60 text-teal-300 border border-teal-800 hover:bg-teal-900/80"
+                  : "bg-teal-50 text-teal-800 border border-teal-200 hover:bg-teal-100"
+              }`}
+              title="Clientes nuevos registrados recientemente con etiqueta Nuevo"
+            >
+              <span>🌱 Nuevos ({clientsWarrantyStats.newClients})</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setWarrantyFilter("eligible_10d")}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer ${
+                warrantyFilter === "eligible_10d"
+                  ? "bg-emerald-600 text-white shadow-xs"
+                  : isDarkMode
+                  ? "bg-emerald-950/60 text-emerald-300 border border-emerald-800 hover:bg-emerald-900/80"
+                  : "bg-emerald-50 text-emerald-800 border border-emerald-200 hover:bg-emerald-100"
+              }`}
+              title="Clientes que compraron hace 10 o más días y no tienen garantías activas (100% listos para promo de recompra)"
+            >
+              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+              <span>🟢 Listos Recompra (≥10d: {clientsWarrantyStats.eligible10Days})</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setWarrantyFilter("recent");
+                setRepurchaseSocialFilter("all");
+              }}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer ${
+                warrantyFilter === "recent"
+                  ? "bg-sky-600 text-white shadow-xs"
+                  : isDarkMode
+                  ? "bg-sky-950/60 text-sky-300 border border-sky-800 hover:bg-sky-900/80"
+                  : "bg-sky-50 text-sky-800 border border-sky-200 hover:bg-sky-100"
+              }`}
+              title="Clientes que compraron recientemente (hace menos de 10 días). En período de entrega/servicio."
+            >
+              <Clock className="w-3.5 h-3.5 text-sky-400" />
+              <span>🔵 Compras Recientes (&lt;10d: {clientsWarrantyStats.recentPurchases})</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setWarrantyFilter("active_warranty");
+                setRepurchaseSocialFilter("all");
+              }}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer ${
+                warrantyFilter === "active_warranty"
+                  ? "bg-rose-600 text-white shadow-xs"
+                  : isDarkMode
+                  ? "bg-rose-950/60 text-rose-300 border border-rose-800 hover:bg-rose-900/80"
+                  : "bg-rose-50 text-rose-800 border border-rose-200 hover:bg-rose-100"
+              }`}
+              title="Clientes con garantía activa en curso (No recomendado enviar promociones)"
+            >
+              <ShieldAlert className="w-3.5 h-3.5" />
+              <span>🔴 Garantía Activa ({clientsWarrantyStats.withActiveWarranty})</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setWarrantyFilter("with_history");
+                setRepurchaseSocialFilter("all");
+              }}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer ${
+                warrantyFilter === "with_history"
+                  ? "bg-amber-600 text-white shadow-xs"
+                  : isDarkMode
+                  ? "bg-amber-950/60 text-amber-300 border border-amber-800 hover:bg-amber-900/80"
+                  : "bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100"
+              }`}
+              title="Clientes que han tenido garantías resueltas en el pasado"
+            >
+              <Clock className="w-3.5 h-3.5" />
+              <span>🟡 Con Historial ({clientsWarrantyStats.withWarrantyHistory})</span>
+            </button>
+          </div>
         </div>
 
-        <div className="flex items-center gap-1.5 flex-wrap">
-          <button
-            type="button"
-            onClick={() => setWarrantyFilter("all")}
-            className={`px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer ${
-              warrantyFilter === "all"
-                ? "bg-indigo-600 text-white shadow-xs"
-                : isDarkMode
-                ? "bg-slate-800 text-slate-300 hover:bg-slate-700"
-                : "bg-gray-100 text-gray-700 hover:bg-gray-200"
-            }`}
-          >
-            Todos ({clientsWarrantyStats.total})
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setWarrantyFilter("new_clients")}
-            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer ${
-              warrantyFilter === "new_clients"
-                ? "bg-teal-600 text-white shadow-xs"
-                : isDarkMode
-                ? "bg-teal-950/60 text-teal-300 border border-teal-800 hover:bg-teal-900/80"
-                : "bg-teal-50 text-teal-800 border border-teal-200 hover:bg-teal-100"
-            }`}
-            title="Clientes nuevos registrados recientemente con etiqueta Nuevo"
-          >
-            <span>🌱 Nuevos ({clientsWarrantyStats.newClients})</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setWarrantyFilter("eligible_10d")}
-            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer ${
-              warrantyFilter === "eligible_10d"
-                ? "bg-emerald-600 text-white shadow-xs"
-                : isDarkMode
-                ? "bg-emerald-950/60 text-emerald-300 border border-emerald-800 hover:bg-emerald-900/80"
-                : "bg-emerald-50 text-emerald-800 border border-emerald-200 hover:bg-emerald-100"
-            }`}
-            title="Clientes que compraron hace 10 o más días y no tienen garantías activas (100% listos para promo de recompra)"
-          >
-            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
-            <span>🟢 Listos Recompra (≥10d: {clientsWarrantyStats.eligible10Days})</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setWarrantyFilter("recent")}
-            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer ${
-              warrantyFilter === "recent"
-                ? "bg-sky-600 text-white shadow-xs"
-                : isDarkMode
-                ? "bg-sky-950/60 text-sky-300 border border-sky-800 hover:bg-sky-900/80"
-                : "bg-sky-50 text-sky-800 border border-sky-200 hover:bg-sky-100"
-            }`}
-            title="Clientes que compraron recientemente (hace menos de 10 días). En período de entrega/servicio."
-          >
-            <Clock className="w-3.5 h-3.5 text-sky-400" />
-            <span>🔵 Compras Recientes (&lt;10d: {clientsWarrantyStats.recentPurchases})</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setWarrantyFilter("active_warranty")}
-            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer ${
-              warrantyFilter === "active_warranty"
-                ? "bg-rose-600 text-white shadow-xs"
-                : isDarkMode
-                ? "bg-rose-950/60 text-rose-300 border border-rose-800 hover:bg-rose-900/80"
-                : "bg-rose-50 text-rose-800 border border-rose-200 hover:bg-rose-100"
-            }`}
-            title="Clientes con garantía activa en curso (No recomendado enviar promociones)"
-          >
-            <ShieldAlert className="w-3.5 h-3.5" />
-            <span>🔴 Garantía Activa ({clientsWarrantyStats.withActiveWarranty})</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setWarrantyFilter("with_history")}
-            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer ${
-              warrantyFilter === "with_history"
-                ? "bg-amber-600 text-white shadow-xs"
-                : isDarkMode
-                ? "bg-amber-950/60 text-amber-300 border border-amber-800 hover:bg-amber-900/80"
-                : "bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100"
-            }`}
-            title="Clientes que han tenido garantías resueltas en el pasado"
-          >
-            <Clock className="w-3.5 h-3.5" />
-            <span>🟡 Con Historial ({clientsWarrantyStats.withWarrantyHistory})</span>
-          </button>
-        </div>
+        {/* Social Network sub-filter specifically for Listos Recompra */}
+        {warrantyFilter === "eligible_10d" && (
+          <div className={`pt-2.5 border-t flex flex-wrap items-center justify-between gap-2 ${
+            isDarkMode ? "border-slate-800" : "border-emerald-100"
+          }`}>
+            <span className={`text-[11px] font-bold ${isDarkMode ? "text-emerald-300" : "text-emerald-800"}`}>
+              Filtrar Listos Recompra solo por Red Social:
+            </span>
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <button
+                type="button"
+                onClick={() => setRepurchaseSocialFilter("all")}
+                className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition cursor-pointer ${
+                  repurchaseSocialFilter === "all"
+                    ? "bg-emerald-600 text-white shadow-xs"
+                    : isDarkMode
+                    ? "bg-slate-800 text-slate-300 hover:bg-slate-700 border border-slate-700"
+                    : "bg-emerald-50/70 text-emerald-900 hover:bg-emerald-100 border border-emerald-200"
+                }`}
+              >
+                Todas las redes ({clientsWarrantyStats.eligible10Days})
+              </button>
+              {clientsWarrantyStats.eligibleBySocial.map((sn) => (
+                <button
+                  key={sn.id}
+                  type="button"
+                  onClick={() => setRepurchaseSocialFilter(sn.id)}
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition cursor-pointer ${
+                    repurchaseSocialFilter === sn.id
+                      ? "bg-emerald-600 text-white shadow-xs"
+                      : isDarkMode
+                      ? "bg-slate-800 text-slate-300 hover:bg-slate-700 border border-slate-700"
+                      : "bg-white text-gray-700 hover:bg-emerald-50 border border-gray-200"
+                  }`}
+                >
+                  {sn.name} ({sn.count})
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
